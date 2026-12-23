@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
-ARG PYTHON_IMAGE=python:3.14.10-slim-trixie@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+ARG PYTHON_IMAGE=python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 FROM ${PYTHON_IMAGE}
 
-# The Python base still bundles zlib before the Debian security fixes.
+# Apply Debian fixes published since the pinned base image was built.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends --only-upgrade zlib1g && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /python-docker
@@ -13,7 +13,9 @@ ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
 COPY requirements.txt requirements.txt
-RUN pip3 install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip==26.3.1 && \
+    python -m pip install --no-cache-dir -r requirements.txt && \
+    python -m pip check
 
 COPY . .
 

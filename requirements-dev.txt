@@ -2,8 +2,8 @@
 -r requirements.txt
 iniconfig==2.3.1
 nodeenv==1.12.0
-packaging==26.3
+packaging==26.4
 pluggy==1.7.0
-Pygments==2.21.0
+Pygments==2.21.1
 pyright==1.1.414
 pytest==9.2.0
