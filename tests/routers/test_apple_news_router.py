@@ -117,6 +117,7 @@ def _cached_article(monkeypatch):
     monkeypatch.setattr(apple_news_router, "read_feed_item_from_cache", payloads.get)
     monkeypatch.setattr(apple_news_router, "write_feed_item_to_cache", write)
     monkeypatch.setattr("router.base_router.read_feed_item_from_cache", payloads.get)
+    monkeypatch.setattr("router.base_router.read_feed_items_from_cache", lambda keys: [payloads.get(key) for key in keys])
     metadata = Metadata(
         title=original["title"], link=original["link"], guid=original["guid"], cache_key=key
     )

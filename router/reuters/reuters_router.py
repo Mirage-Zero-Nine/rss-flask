@@ -18,6 +18,7 @@ from router.reuters.reuters_constants import (
 )
 from utils.cache_store import (
     acquire_cache_lock,
+    cache_lock_key,
     read_feed_item_from_cache,
     read_last_build_time,
     read_metadata_list,
@@ -90,6 +91,9 @@ class ReutersRouter(BaseRouter):
 
     def _lock_name_for_category(self, category: str) -> str:
         return f"reuters-combined-metadata:{category}"
+
+    def metadata_lock_keys(self) -> tuple[str, ...]:
+        return tuple(cache_lock_key(self._lock_name_for_category(category)) for category in sorted(self.combined_categories))
 
     def _acquire_metadata_lock(self, category: str, source: str, incoming_count: int) -> str | None:
         lock_name = self._lock_name_for_category(category)
@@ -684,7 +688,8 @@ class ReutersRouter(BaseRouter):
                 # upgrading a Yahoo-filled slot).
                 existing_payload = read_feed_item_from_cache(metadata.cache_key)
                 has_existing_content = bool(existing_payload and existing_payload.get("description"))
-                entry.persist_to_cache(self.router_path, cache_key_override=metadata.cache_key)
+                if not entry.persist_to_cache(self.router_path, cache_key_override=metadata.cache_key):
+                    continue
                 articles_written += 1
                 if has_existing_content:
                     articles_replaced_existing += 1
@@ -706,8 +711,11 @@ class ReutersRouter(BaseRouter):
                     )
                 final_metadata.append(metadata)
 
+            if not final_metadata:
+                return False
             merged_metadata = self._merge_reuters_metadata(latest_metadata, final_metadata)
-            replace_metadata_list(article_list_key, merged_metadata)
+            if not replace_metadata_list(article_list_key, merged_metadata):
+                return False
             last_build_time = datetime.now(timezone.utc)
             write_last_build_time(router_cache_key, last_build_time)
             logging.info(
@@ -1036,22 +1044,23 @@ class ReutersRouter(BaseRouter):
                         )
                     else:
                         entry = fetched_entries.get(provisional_key)
-                        if entry and entry.description:
-                            entry.persist_to_cache(self.router_path, cache_key_override=metadata.cache_key)
-                            articles_written += 1
-                            logging.info(
-                                "Reuters Yahoo-source filled empty slot category=%s key=%s title=%s link=%s",
-                                category,
-                                metadata.cache_key,
-                                metadata.title[:80],
-                                metadata.link,
-                            )
-                        else:
+                        if not entry or not entry.persist_to_cache(self.router_path, cache_key_override=metadata.cache_key):
                             skipped_no_payload += 1
+                            continue
+                        articles_written += 1
+                        logging.info(
+                            "Reuters Yahoo-source filled empty slot category=%s key=%s title=%s link=%s",
+                            category,
+                            metadata.cache_key,
+                            metadata.title[:80],
+                            metadata.link,
+                        )
                     final_metadata.append(metadata)
 
                 merged_metadata = self._merge_yahoo_metadata(latest_metadata, final_metadata)
-                replace_metadata_list(article_list_key, merged_metadata)
+                if final_metadata and not replace_metadata_list(article_list_key, merged_metadata):
+                    category_outcomes[category] = "metadata_write_failed"
+                    continue
                 logging.info(
                     "Reuters Yahoo-source category=%s wrote=%d skipped_existing=%d skipped_no_payload=%d "
                     "key_changes=%d metadata_total=%d merged_total=%d previous_metadata=%d",

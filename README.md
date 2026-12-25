@@ -102,13 +102,23 @@ python -m pyright
 
 ## Cache Model
 
-Redis stores three kinds of data:
+Redis stores feed data and retention bookkeeping.
 
 - Metadata list per feed variant.
 - Article content payload per article.
 - Last-build timestamp per feed variant.
+- Client article-access scores and cleanup generations.
 
 Cache keys are derived from router path plus optional route parameters.
+Refreshes publish new metadata only when the corresponding article body has
+been stored. A failed fetch leaves existing cache records available. The Sony
+Alpha Rumors refresh can also recover up to four missing historical bodies
+per run from their original article URLs.
+
+Feed requests read article bodies in batches and omit missing or empty
+bodies. Requests for the same feed can share one render. The process keeps
+rendered XML for up to 15 seconds, with limits of 24 feeds and 64 MiB total.
+A new last-build timestamp or cleanup generation bypasses the previous version immediately.
 
 Examples:
 
@@ -128,6 +138,30 @@ There are two timing layers:
 The global scheduler determines how often jobs are considered. The router-level `period` determines whether that router actually refetches upstream content or keeps serving the existing cache.
 
 The current default global scheduler interval is `15` minutes.
+
+## Scheduled Redis retention
+
+The existing scheduler checks for unused cache entries daily at **04:30 UTC**.
+It removes an article only when its publication date is older than 30 days
+and no client has received it in an RSS response in the previous 30 days.
+The initial 30-day observation period is persisted in Redis so existing data
+receives a full window of tracking. If access tracking fails, the observation
+period restarts when Redis is available. Cleanup skips a source if any feed
+index is missing or unexpected. An undated body is kept even if its feed
+metadata has a date.
+
+Only a successful RSS GET records the article keys included in the response,
+including when the rendered XML is cached. Article links go to the publishers.
+A client that continues fetching a full feed keeps the entries included in
+that feed active. If the server cannot confirm that the returned articles
+are protected from cleanup, it retries once and returns HTTP 503 if the
+second attempt also fails.
+
+Cleanup removes an eligible body and its references from all declared feed
+variants in the same Redis transaction. It leaves last-build timestamps in
+place and invalidates the affected rendered feeds. Set
+`RSS_CACHE_RETENTION_ENABLED=0` to pause the daily cleanup while continuing
+to record client access. The scheduler logs aggregate cleanup counts.
 
 ## Active Endpoints
 
@@ -154,7 +188,7 @@ are retained.
 Apple Newsroom accepts ISO 8601 Atom dates as well as RFC 2822 RSS dates.
 Article publication dates take precedence over Atom update timestamps. During
 refresh, cached articles with missing dates are repaired without replacing their
-content. RSS requests remain read-only.
+content. RSS requests record access without modifying article content.
 
 ### Parameterized Routes
 

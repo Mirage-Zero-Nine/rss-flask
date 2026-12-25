@@ -105,6 +105,7 @@ def test_existing_cached_article_reused_without_fetch_or_write_and_renders_same_
         pytest.fail("Existing cached article must not be fetched or rewritten")
 
     monkeypatch.setattr("router.base_router.read_feed_item_from_cache", read)
+    monkeypatch.setattr("router.base_router.read_feed_items_from_cache", lambda keys: [read(key) for key in keys])
     monkeypatch.setattr("router.embassy.china_embassy_news.get_link_content_with_urllib_request", forbidden)
     monkeypatch.setattr("utils.feed_item_object.write_feed_item_to_cache", forbidden)
     router = build_router()

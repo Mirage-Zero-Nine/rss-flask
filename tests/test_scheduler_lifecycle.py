@@ -124,3 +124,18 @@ def test_cleanup_failure_preserves_interruption_and_resets_guard(startup, monkey
     assert caught.value is interruption
     assert module._scheduler_started is False
     assert "Scheduler cleanup failed after interrupted startup" in caplog.text
+
+
+def test_retention_is_registered_daily_without_running_during_startup(startup):
+    fake, _ = startup
+    runs = []
+    job = lambda: runs.append("prune")
+
+    assert module.router_refresh_job_scheduler([], retention_job=job) is fake
+
+    [(callback, options)] = fake.jobs
+    assert callback is job
+    assert options["trigger"] == "cron"
+    assert (options["hour"], options["minute"], str(options["timezone"])) == (4, 30, "UTC")
+    assert options["coalesce"] is True and options["max_instances"] == 1
+    assert not runs
