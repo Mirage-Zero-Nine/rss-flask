@@ -43,7 +43,7 @@ class FeedItem:
             "guid: " + guid + '\n' + \
             "with content? " + with_content
 
-    def persist_to_cache(self, router_path: str, cache_key_override: str | None = None) -> None:
+    def persist_to_cache(self, router_path: str, cache_key_override: str | None = None) -> bool:
         """
         Store the feed item in Redis under the router-specific cache prefix.
         :param router_path: name of the router path
@@ -61,7 +61,7 @@ class FeedItem:
             "guid": self.guid,
             "with_content": self.with_content
         }
-        write_feed_item_to_cache(self.cache_key, payload)
+        return write_feed_item_to_cache(self.cache_key, payload)
 
 
 @dataclass

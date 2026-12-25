@@ -19,6 +19,8 @@ DEFAULT_REDIS_URL = os.environ.get("RSS_REDIS_URL") or config_data.get("rss_redi
 MetadataDict = dict[str, Any]
 FeedItemPayload = dict[str, Any]
 _NO_REDIS_LOCK_TOKEN = "no-redis-cache-lock"
+_ARTICLE_READ_BATCH_SIZE = 128
+_METADATA_WRITE_ATTEMPTS = 3
 
 
 def _create_redis_client(redis_url: str) -> redis.Redis:
@@ -74,17 +76,17 @@ def read_metadata_list(cache_key: str) -> list[MetadataDict] | None:
         if raw is None:
             return None
 
-        metadata = json.loads(raw)
-        if not isinstance(metadata, list):
-            logging.error("Redis metadata list for key=%s is not a list", cache_key)
-            return None
-        if not all(isinstance(item, dict) for item in metadata):
-            logging.error("Redis metadata list for key=%s contains non-object items", cache_key)
-            return None
-        return cast(list[MetadataDict], metadata)
-    except (redis.RedisError, json.JSONDecodeError) as exc:
+        return _decode_metadata_list(raw)
+    except (redis.RedisError, ValueError) as exc:
         _log_error("read metadata list", exc)
         return None
+
+
+def _decode_metadata_list(raw: str) -> list[MetadataDict]:
+    metadata = json.loads(raw)
+    if not isinstance(metadata, list) or not all(isinstance(item, dict) for item in metadata):
+        raise ValueError("metadata list must contain only objects")
+    return cast(list[MetadataDict], metadata)
 
 
 def _metadata_identity(metadata_dict: MetadataDict) -> Any:
@@ -115,29 +117,56 @@ def _merge_metadata_dicts(existing_metadata: list[MetadataDict], incoming_metada
     return list(merged.values())
 
 
-def write_metadata_list(cache_key: str, metadata_list: list[Any]) -> None:
-    if not _has_client():
-        return
+def write_metadata_list(cache_key: str, metadata_list: list[Any]) -> int:
+    """Merge only rows with usable bodies, while preserving previous rows."""
+    if _redis_client is None or not metadata_list:
+        return 0
 
-    try:
-        incoming_metadata = [_metadata_to_dict(metadata) for metadata in metadata_list]
-        existing_metadata = read_metadata_list(cache_key) or []
-        merged_metadata = _merge_metadata_dicts(existing_metadata, incoming_metadata)
-        payload = json.dumps(merged_metadata)
-        _redis_client.set(metadata_list_key(cache_key), payload)
-    except (redis.RedisError, TypeError) as exc:
-        _log_error("write metadata list", exc)
+    incoming = [_metadata_to_dict(metadata) for metadata in metadata_list if metadata.cache_key]
+    article_keys = list(dict.fromkeys(row["cache_key"] for row in incoming))
+    if not article_keys:
+        return 0
+
+    index_key = metadata_list_key(cache_key)
+    for _ in range(_METADATA_WRITE_ATTEMPTS):
+        try:
+            with _redis_client.pipeline() as pipe:
+                # A refresh or retention cleanup may change the index or a
+                # body between verification and publication. Retry the merge.
+                pipe.watch(index_key, *article_keys)
+                raw_index = pipe.get(index_key)
+                existing = _decode_metadata_list(raw_index) if raw_index is not None else []
+                payloads = _read_article_batches(pipe, article_keys)
+                available_keys = {
+                    key for key, payload in zip(article_keys, payloads, strict=True)
+                    if payload is not None and has_article_body(payload.get("description"))
+                }
+                publishable = [row for row in incoming if row["cache_key"] in available_keys]
+                if not publishable:
+                    return 0
+                pipe.multi()
+                pipe.set(index_key, json.dumps(_merge_metadata_dicts(existing, publishable)))
+                pipe.execute()
+                return len(publishable)
+        except redis.WatchError:
+            continue
+        except (redis.RedisError, TypeError, ValueError) as exc:
+            _log_error("write metadata list", exc)
+            return 0
+    logging.warning("Redis metadata changed during publication for key=%s; will retry on refresh", cache_key)
+    return 0
 
 
-def replace_metadata_list(cache_key: str, metadata_list: list[Any]) -> None:
-    if not _has_client():
-        return
+def replace_metadata_list(cache_key: str, metadata_list: list[Any]) -> bool:
+    if _redis_client is None:
+        return False
 
     try:
         payload = json.dumps([_metadata_to_dict(metadata) for metadata in metadata_list])
-        _redis_client.set(metadata_list_key(cache_key), payload)
+        return bool(_redis_client.set(metadata_list_key(cache_key), payload))
     except (redis.RedisError, TypeError) as exc:
         _log_error("replace metadata list", exc)
+        return False
 
 
 def acquire_cache_lock(lock_name: str, ttl_seconds: int = 120) -> str | None:
@@ -234,34 +263,66 @@ def write_last_build_time(cache_key: str, last_build_time: datetime, ttl_seconds
         _log_error("write last build time", exc)
 
 
-def write_feed_item_to_cache(key: str, payload: FeedItemPayload) -> None:
-    if not _has_client():
+def has_article_body(description: Any) -> bool:
+    return isinstance(description, str) and bool(description.strip())
+
+
+def write_feed_item_to_cache(key: str, payload: FeedItemPayload) -> bool:
+    if not has_article_body(payload.get("description")):
+        return False
+    if _redis_client is None:
         logging.error("Redis client unavailable; feed item write skipped for key=%s", key)
-        return
+        return False
 
     try:
-        _redis_client.set(key, json.dumps(payload))
+        return bool(_redis_client.set(key, json.dumps(payload)))
     except (redis.RedisError, TypeError) as exc:
         _log_error("write feed item", exc)
+        return False
+
+
+def _decode_article(key: str, raw: str | None) -> FeedItemPayload | None:
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        _log_error("decode feed item", exc)
+        return None
+    if not isinstance(payload, dict):
+        logging.error("Redis feed item for key=%s is not an object", key)
+        return None
+    return cast(FeedItemPayload, payload)
+
+
+def _read_article_batches(
+    client: redis.Redis, keys: list[str],
+) -> list[FeedItemPayload | None]:
+    payloads = []
+    for start in range(0, len(keys), _ARTICLE_READ_BATCH_SIZE):
+        batch = keys[start:start + _ARTICLE_READ_BATCH_SIZE]
+        payloads.extend(
+            _decode_article(key, raw) for key, raw in zip(batch, client.mget(batch), strict=True)
+        )
+    return payloads
+
+
+def read_feed_items_from_cache(keys: list[str]) -> list[FeedItemPayload | None] | None:
+    """Read in order, including missing keys. Return None for a Redis error."""
+    if _redis_client is None:
+        return None
+    try:
+        return _read_article_batches(_redis_client, keys)
+    except redis.RedisError as exc:
+        _log_error("read feed item batch", exc)
+        return None
 
 
 def read_feed_item_from_cache(key: str | None) -> FeedItemPayload | None:
-    if key is None:
+    if not key or _redis_client is None:
         return None
-
-    if not _has_client():
-        return None
-
     try:
-        raw = _redis_client.get(key)
-        if raw is None:
-            return None
-
-        payload = json.loads(raw)
-        if not isinstance(payload, dict):
-            logging.error("Redis feed item for key=%s is not an object", key)
-            return None
-        return cast(FeedItemPayload, payload)
-    except (redis.RedisError, json.JSONDecodeError) as exc:
+        return _decode_article(key, _redis_client.get(key))
+    except redis.RedisError as exc:
         _log_error("read feed item", exc)
         return None

@@ -109,6 +109,15 @@ Redis stores three kinds of data:
 - Last-build timestamp per feed variant.
 
 Cache keys are derived from router path plus optional route parameters.
+Refreshes publish new metadata only when the corresponding article body has
+been stored. A failed fetch leaves existing cache records available. The Sony
+Alpha Rumors refresh can also recover up to four missing historical bodies
+per run from their original article URLs.
+
+Feed requests read article bodies in batches and omit missing or empty
+bodies. Requests for the same feed can share one render. The process keeps
+rendered XML for up to 15 seconds, with limits of 24 feeds and 64 MiB total.
+A new last-build timestamp bypasses the previous version immediately.
 
 Examples:
 

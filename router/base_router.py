@@ -1,19 +1,30 @@
 import datetime as dt
 import logging
-import pytz
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from flask import Response, make_response
+from flask import Response
 from datetime import datetime
 
-from utils.cache_store import read_feed_item_from_cache, read_last_build_time, read_metadata_list, write_last_build_time, write_metadata_list
+from utils.cache_store import (
+    FeedItemPayload,
+    cache_is_ready,
+    has_article_body,
+    read_feed_item_from_cache,
+    read_feed_items_from_cache,
+    read_last_build_time,
+    read_metadata_list,
+    write_last_build_time,
+    write_metadata_list,
+)
 from utils.feed_item_object import Metadata, FeedItem, generate_cache_key, convert_router_path_to_cache_prefix
 from utils.log_context import reset_current_router, set_current_router
+from utils.rendered_feed_cache import RenderedFeedCache
 from utils.xml_utilities import generate_feed_object_for_new_router
 
 
 RouterParameter = dict[str, Any]
+_rendered_feeds = RenderedFeedCache()
 
 
 class BaseRouter:
@@ -71,7 +82,7 @@ class BaseRouter:
         """
         cached_entry = self.__load_article_from_cache(article_metadata.cache_key)
         if cached_entry:
-            if not cached_entry.description:
+            if not has_article_body(cached_entry.description):
                 logging.warning(
                     "Router %s cached article has empty description; refetching link=%s cache_key=%s",
                     self.router_path, article_metadata.link, article_metadata.cache_key,
@@ -87,14 +98,10 @@ class BaseRouter:
         token = set_current_router(self.router_path)
         try:
             self._get_article_content(article_metadata, entry)
-            if not entry.description:
-                logging.warning("Router %s _get_article_content returned empty description for link=%s", self.router_path, article_metadata.link)
         except Exception as exc:
             logging.error("Router %s error during _get_article_content for link=%s: %s", self.router_path, article_metadata.link, exc)
         finally:
             reset_current_router(token)
-        if not entry.description:
-            logging.warning("Router %s returning article with empty description link=%s", self.router_path, article_metadata.link)
         return entry
 
     def _get_article_content(self, article_metadata: Metadata, entry: FeedItem) -> None:
@@ -115,23 +122,28 @@ class BaseRouter:
         Read-only entry point of the router.
         :return: XML feed
         """
-        logging.info("Router %s reading cached content parameter=%s", self.router_path, parameter)
-        last_build_time, article_metadata_list = self._read_cached_article_metadata_list(parameter=parameter)
-        if not article_metadata_list:
-            logging.warning("Router %s no metadata in cache for parameter=%s; feed will be empty", self.router_path, parameter)
-        feed_entries_list = self._build_feed_entries_from_metadata(article_metadata_list)
-        if not feed_entries_list:
-            logging.warning("Router %s built 0 feed entries for parameter=%s; serving empty feed", self.router_path, parameter)
-        logging.info('Router %s metadata_count=%d feed_entries_count=%d parameter=%s', self.router_path, len(article_metadata_list) if article_metadata_list else 0, len(feed_entries_list), parameter)
-        feed_last_build_time = last_build_time or dt.datetime.now(pytz.timezone('GMT'))
-        feed = self._generate_response(last_build_time=feed_last_build_time,
-                                       feed_entries_list=feed_entries_list,
-                                       parameter=parameter)
-        logging.debug("Router %s serving feed lastBuildDate=%s", self.router_path, feed.lastBuildDate)
+        cache_key = self.__generate_cache_key_for_router(parameter)
+        version = read_last_build_time(cache_key)
 
-        response = make_response(feed.rss())
-        response.headers.set('Content-Type', 'application/rss+xml; charset=utf-8')
-        return response
+        def render() -> tuple[bytes, bool]:
+            article_list_key = self._build_article_list_cache_key(cache_key)
+            metadata = self.__build_metadata_list(read_metadata_list(article_list_key))
+            entries = self._build_feed_entries_from_metadata(metadata)
+            feed = self._generate_response(
+                last_build_time=version or dt.datetime.now(dt.timezone.utc),
+                feed_entries_list=entries,
+                parameter=parameter,
+            )
+            xml = feed.rss().encode("utf-8")
+            # A completed refresh can change the data during rendering.
+            current = bool(entries) and read_last_build_time(cache_key) == version
+            return xml, current
+
+        if version is not None or cache_is_ready():
+            xml = _rendered_feeds.get_or_render(cache_key, version, render)
+        else:
+            xml, _ = render()
+        return Response(xml, content_type="application/rss+xml; charset=utf-8")
 
     def refresh_cache(
         self,
@@ -168,22 +180,12 @@ class BaseRouter:
 
         if not article_metadata_list:
             logging.warning(
-                "Router %s refresh returned 0 articles for parameter=%s; publishing empty metadata list",
-                self.router_path,
-                parameter,
+                "Router %s refresh returned 0 articles for parameter=%s; keeping cached metadata",
+                self.router_path, parameter,
             )
-            article_list_key = self._build_article_list_cache_key(cache_key)
-            self._write_article_list_to_cache(article_list_key, [])
-            last_build_time = dt.datetime.now(pytz.timezone('GMT'))
-            write_last_build_time(cache_key, last_build_time)
-            logging.info(
-                "Router %s recorded empty refresh at: %s",
-                self.router_path,
-                last_build_time.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3],
-            )
+            write_last_build_time(cache_key, dt.datetime.now(dt.timezone.utc))
             return False
 
-        cached_article_count = 0
         for article_metadata in article_metadata_list:
             try:
                 self._get_article(article_metadata)
@@ -191,34 +193,26 @@ class BaseRouter:
                 logging.exception("Router %s failed to retrieve article content link=%s cache_key=%s: %s",
                                   self.router_path, article_metadata.link, article_metadata.cache_key, exc)
 
-            cached_entry = self.__load_article_from_cache(article_metadata.cache_key)
-            if cached_entry is None:
-                logging.warning(
-                    "Router %s article content unavailable in cache for link=%s; metadata will still be published",
-                    self.router_path,
-                    article_metadata.link,
-                )
-                continue
-
-            cached_article_count += 1
-
         article_list_key = self._build_article_list_cache_key(cache_key)
-        # Publish the current upstream article list even if some article bodies failed to cache.
-        self._write_article_list_to_cache(article_list_key, article_metadata_list)
-
-        logging.info(
-            'Router %s published %d metadata items; article content cached for %d items (previous metadata count=%d) parameter=%s',
-            self.router_path,
-            len(article_metadata_list),
-            cached_article_count,
-            len(cached_metadata) if cached_metadata else 0,
-            parameter,
+        published_count = write_metadata_list(article_list_key, article_metadata_list)
+        self._repair_cached_articles(
+            cached_metadata or [], {metadata.cache_key for metadata in article_metadata_list},
         )
+        if published_count:
+            write_last_build_time(cache_key, dt.datetime.now(dt.timezone.utc))
+        if published_count < len(article_metadata_list):
+            logging.warning(
+                "Router %s published %d of %d upstream entries with usable bodies",
+                self.router_path, published_count, len(article_metadata_list),
+            )
+        else:
+            logging.info("Router %s published %d entries with usable bodies", self.router_path, published_count)
+        return published_count > 0
 
-        last_build_time = dt.datetime.now(pytz.timezone('GMT'))
-        write_last_build_time(cache_key, last_build_time)
-        logging.info('Router %s scheduler refresh completed at: %s', self.router_path, last_build_time.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3])
-        return True
+    def _repair_cached_articles(
+        self, cached_metadata: list[dict[str, Any]], incoming_keys: set[str],
+    ) -> None:
+        """Recover incomplete historical entries in supported source routers."""
 
     def warm_cache(
         self,
@@ -298,21 +292,32 @@ class BaseRouter:
                 entry.created_time = parsed_published
 
     def _build_feed_entries_from_metadata(self, article_metadata_list: list[Metadata]) -> list[FeedItem]:
-        feed_entries_list: list[FeedItem] = []
-        for article_metadata in article_metadata_list:
-            entry = self.__load_article_from_cache(article_metadata.cache_key)
-            if entry is None:
-                logging.warning("Router %s article missing from cache key=%s link=%s", self.router_path, article_metadata.cache_key, article_metadata.link)
-                continue
+        if not article_metadata_list:
+            return []
 
-            self._apply_metadata_to_feed_entry(article_metadata, entry)
-            if entry.description is None:
-                logging.warning("Router %s article has None description key=%s link=%s", self.router_path, article_metadata.cache_key, article_metadata.link)
+        keys = [metadata.cache_key for metadata in article_metadata_list]
+        payloads = read_feed_items_from_cache(keys)
+        if payloads is None:
+            return []
+
+        feed_entries_list: list[FeedItem] = []
+        missing = empty = 0
+        for metadata, payload in zip(article_metadata_list, payloads, strict=True):
+            if not payload:
+                missing += 1
                 continue
+            if not has_article_body(payload.get("description")):
+                empty += 1
+                continue
+            entry = self.__build_cached_article(metadata.cache_key, payload)
+            self._apply_metadata_to_feed_entry(metadata, entry)
             feed_entries_list.append(entry)
-        logging.info("Router %s built %d feed entries from cache", self.router_path, len(feed_entries_list))
-        if len(feed_entries_list) < len(article_metadata_list):
-            logging.info("Router %s dropped %d entries (missing description) out of %d metadata items", self.router_path, len(article_metadata_list) - len(feed_entries_list), len(article_metadata_list))
+
+        if missing or empty:
+            logging.warning(
+                "Router %s rendered %d of %d cached entries: %d missing bodies, %d empty bodies",
+                self.router_path, len(feed_entries_list), len(article_metadata_list), missing, empty,
+            )
         return feed_entries_list
 
     def __generate_cache_key_for_router(self, parameter: RouterParameter | None = None) -> str:
@@ -336,11 +341,11 @@ class BaseRouter:
 
     def __load_article_from_cache(self, cache_key: str | None) -> FeedItem | None:
         article_data = read_feed_item_from_cache(cache_key)
-        if not article_data:
+        if not cache_key or not article_data:
             return None
-        if cache_key is None:
-            return None
+        return self.__build_cached_article(cache_key, article_data)
 
+    def __build_cached_article(self, cache_key: str, article_data: FeedItemPayload) -> FeedItem:
         entry = FeedItem(
             title=article_data.get("title"),
             link=article_data.get("link"),
@@ -389,7 +394,3 @@ class BaseRouter:
                 metadata_dict["cache_key"] = metadata_dict.pop("json_name")
             metadata_objects.append(Metadata(**metadata_dict))
         return metadata_objects
-
-    @staticmethod
-    def _write_article_list_to_cache(cache_key: str, article_metadata_list: list[Metadata]) -> None:
-        write_metadata_list(cache_key, article_metadata_list)
