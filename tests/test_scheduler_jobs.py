@@ -1,4 +1,4 @@
-from application.scheduler_jobs import build_scheduler_jobs
+from application.scheduler_jobs import build_retention_scopes, build_scheduler_jobs
 
 
 def test_apnews_jobs_removed():
@@ -18,3 +18,17 @@ def test_scheduler_jobs_each_have_warmup_and_refresh_callables():
     for job in jobs:
         assert callable(job.get("warmup")), f"job {job['name']} missing warmup"
         assert callable(job.get("refresh")), f"job {job['name']} missing refresh"
+
+
+def test_retention_scope_lists_all_served_variants_and_shared_writer_locks():
+    scopes = {scope.prefix: scope for scope in build_retention_scopes()}
+    indexes = [index for scope in scopes.values() for index in scope.indexes]
+    assert len(indexes) == len(set(indexes)) == 24
+    assert len(scopes["router_cache:openai-news"].indexes) == 9
+    assert len(scopes["router_cache:zaobao-realtime"].indexes) == 3
+    reuters = scopes["router_cache:reuters"]
+    assert len(reuters.indexes) == 2
+    assert set(reuters.lock_keys) == {
+        "cache_lock:reuters-combined-metadata:world",
+        "cache_lock:reuters-combined-metadata:business",
+    }

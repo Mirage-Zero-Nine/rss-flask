@@ -18,6 +18,7 @@ from router.reuters.reuters_constants import (
 )
 from utils.cache_store import (
     acquire_cache_lock,
+    cache_lock_key,
     read_feed_item_from_cache,
     read_last_build_time,
     read_metadata_list,
@@ -90,6 +91,9 @@ class ReutersRouter(BaseRouter):
 
     def _lock_name_for_category(self, category: str) -> str:
         return f"reuters-combined-metadata:{category}"
+
+    def metadata_lock_keys(self) -> tuple[str, ...]:
+        return tuple(cache_lock_key(self._lock_name_for_category(category)) for category in sorted(self.combined_categories))
 
     def _acquire_metadata_lock(self, category: str, source: str, incoming_count: int) -> str | None:
         lock_name = self._lock_name_for_category(category)

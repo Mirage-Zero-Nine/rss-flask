@@ -3,16 +3,24 @@ import logging
 import os
 import uuid
 from collections import OrderedDict
-from typing import Any, cast
+from datetime import datetime
+from threading import Lock
+from typing import TYPE_CHECKING, Any, cast
 
 import redis
-from datetime import datetime
 
 from utils.config import load_config
+from utils.retention_keys import TRACKING_SINCE_KEY, access_key, generation_key
 from utils.router_constants import (
     last_build_time_ttl_seconds,
     warm_lock_ttl_seconds,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from utils.cache_retention import RetentionScope
+
 config_data = load_config()
 
 DEFAULT_REDIS_URL = os.environ.get("RSS_REDIS_URL") or config_data.get("rss_redis_url") or "redis://localhost:6379/0"
@@ -21,6 +29,26 @@ FeedItemPayload = dict[str, Any]
 _NO_REDIS_LOCK_TOKEN = "no-redis-cache-lock"
 _ARTICLE_READ_BATCH_SIZE = 128
 _METADATA_WRITE_ATTEMPTS = 3
+_tracking_lock = Lock()
+_tracking_gap = False
+FeedRenderVersion = tuple[datetime | None, int]
+
+_RECORD_FEED_ACCESS = """
+if (redis.call("GET", KEYS[2]) or "0") ~= ARGV[1] then
+    return 0
+end
+local now = redis.call("TIME")[1]
+redis.call("SET", KEYS[3], now, "NX")
+for first = 2, #ARGV, 128 do
+    local updates = {}
+    for i = first, math.min(first + 127, #ARGV) do
+        updates[#updates + 1] = now
+        updates[#updates + 1] = ARGV[i]
+    end
+    redis.call("ZADD", KEYS[1], "GT", unpack(updates))
+end
+return 1
+"""
 
 
 def _create_redis_client(redis_url: str) -> redis.Redis:
@@ -169,12 +197,16 @@ def replace_metadata_list(cache_key: str, metadata_list: list[Any]) -> bool:
         return False
 
 
+def cache_lock_key(lock_name: str) -> str:
+    return f"cache_lock:{lock_name}"
+
+
 def acquire_cache_lock(lock_name: str, ttl_seconds: int = 120) -> str | None:
     if not _has_client():
         return _NO_REDIS_LOCK_TOKEN
 
     token = uuid.uuid4().hex
-    lock_key = f"cache_lock:{lock_name}"
+    lock_key = cache_lock_key(lock_name)
     try:
         result = _redis_client.set(lock_key, token, nx=True, ex=ttl_seconds)
         if result is True or result == 1:
@@ -189,7 +221,7 @@ def release_cache_lock(lock_name: str, token: str) -> None:
     if not _has_client() or token == _NO_REDIS_LOCK_TOKEN:
         return
 
-    lock_key = f"cache_lock:{lock_name}"
+    lock_key = cache_lock_key(lock_name)
     script = """
     if redis.call("get", KEYS[1]) == ARGV[1] then
         return redis.call("del", KEYS[1])
@@ -247,6 +279,81 @@ def read_last_build_time(cache_key: str) -> datetime | None:
     except (redis.RedisError, ValueError) as exc:
         _log_error("read last build time", exc)
         return None
+
+
+def read_feed_render_version(cache_key: str, article_prefix: str) -> FeedRenderVersion | None:
+    """Obtain the refresh timestamp and prune generation in one Redis read."""
+    if _redis_client is None:
+        return None
+    try:
+        raw_time, raw_generation = _redis_client.mget([
+            router_last_build_time_key(cache_key), generation_key(article_prefix),
+        ])
+        try:
+            last_build = datetime.fromisoformat(raw_time) if raw_time is not None else None
+        except ValueError as exc:
+            _log_error("decode last build time", exc)
+            last_build = None
+        return last_build, int(raw_generation or 0)
+    except (redis.RedisError, ValueError) as exc:
+        _log_error("read feed version", exc)
+        return None
+
+
+def note_access_tracking_gap() -> None:
+    global _tracking_gap
+    with _tracking_lock:
+        _tracking_gap = True
+
+
+def _tracking_reliable() -> bool:
+    with _tracking_lock:
+        return not _tracking_gap
+
+
+def _restore_tracking_observation(client: redis.Redis) -> None:
+    global _tracking_gap
+    with _tracking_lock:
+        if _tracking_gap:
+            client.set(TRACKING_SINCE_KEY, client.time()[0])
+            _tracking_gap = False
+
+
+def record_feed_access(article_prefix: str, generation: int, article_keys: tuple[str, ...]) -> bool:
+    """Record the articles in a GET. Return false if cleanup invalidated the render."""
+    if not article_keys:
+        return True
+    if _redis_client is None:
+        note_access_tracking_gap()
+        return True
+    try:
+        if not _tracking_reliable():
+            _restore_tracking_observation(_redis_client)
+        return bool(_redis_client.eval(
+            _RECORD_FEED_ACCESS, 3, access_key(article_prefix), generation_key(article_prefix),
+            TRACKING_SINCE_KEY, generation, *article_keys,
+        ))
+    except redis.RedisError as exc:
+        note_access_tracking_gap()
+        logging.warning("Redis feed access tracking failed (%s); cleanup observation will restart",
+                        type(exc).__name__)
+        return True
+
+
+def run_cache_retention(scopes: "Iterable[RetentionScope]") -> None:
+    """Run the scheduler's cleanup with the application's existing Redis connection."""
+    from utils.cache_retention import prune_cache
+
+    if _redis_client is None:
+        logging.warning("Scheduled cache retention skipped because Redis is unavailable")
+        return
+    try:
+        _restore_tracking_observation(_redis_client)
+        summary = prune_cache(_redis_client, scopes, tracking_reliable=_tracking_reliable)
+    except (redis.RedisError, ValueError) as exc:
+        logging.warning("Scheduled cache retention stopped (%s)", type(exc).__name__)
+        return
+    logging.info("Scheduled cache retention: %s", summary)
 
 
 def write_last_build_time(cache_key: str, last_build_time: datetime, ttl_seconds: int | None = None) -> None:

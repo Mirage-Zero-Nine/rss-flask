@@ -205,29 +205,75 @@ def test_failed_content_does_not_publish_or_advance_build_time(monkeypatch):
     assert last_build_times["/fake"] == last_success
 
 
-def test_feed_response_reuses_bytes_and_drops_old_render_on_refresh(monkeypatch):
+def test_feed_response_tracks_cache_hits_but_not_head(monkeypatch):
     router = FakeRouter()
     feed_items, _, last_build_times = install_memory_cache(monkeypatch)
     monkeypatch.setattr("router.base_router._rendered_feeds", RenderedFeedCache())
+    monkeypatch.setattr(
+        "router.base_router.read_feed_render_version", lambda key, _prefix: (last_build_times.get(key), 0),
+    )
     assert router.refresh_cache(force=True)
     app = Flask(__name__)
     app.add_url_rule("/fake", "fake", router.get_rss_xml_response)
     batch_reads = []
+    fetches = []
+
     def read_batch(keys):
         batch_reads.append(keys)
         return [feed_items.get(key) for key in keys]
-    monkeypatch.setattr("router.base_router.read_feed_items_from_cache", read_batch)
 
+    def record(prefix, generation, keys):
+        fetches.append((prefix, generation, keys))
+        return True
+
+    monkeypatch.setattr("router.base_router.read_feed_items_from_cache", read_batch)
+    monkeypatch.setattr("router.base_router.record_feed_access", record)
     client = app.test_client()
+
     first = client.get("/fake")
     second = client.get("/fake")
+    assert client.head("/fake").status_code == 200
     assert first.content_type == "application/rss+xml; charset=utf-8"
     assert first.data == second.data
     assert ET.fromstring(first.data).findtext("./channel/item/description") == "<p>Body</p>"
     assert len(batch_reads) == 1
+    assert fetches == [("router_cache:fake", 0, tuple(batch_reads[0]))] * 2
+
     feed_items[batch_reads[0][0]]["description"] = "<p>Updated</p>"
     last_build_times["/fake"] += dt.timedelta(seconds=1)
     third = client.get("/fake")
     assert ET.fromstring(third.data).findtext("./channel/item/description") == "<p>Updated</p>"
     assert len(batch_reads) == 2
     assert router.article_content_calls == 1
+
+
+def test_feed_rerenders_if_cleanup_happens_before_access_is_recorded(monkeypatch):
+    router = FakeRouter()
+    feed_items, metadata, last_build_times = install_memory_cache(monkeypatch)
+    monkeypatch.setattr("router.base_router._rendered_feeds", RenderedFeedCache())
+    assert router.refresh_cache(force=True)
+    generation = 0
+    records = []
+    monkeypatch.setattr(
+        "router.base_router.read_feed_render_version",
+        lambda key, _prefix: (last_build_times[key], generation),
+    )
+
+    def record(_prefix, old_generation, keys):
+        nonlocal generation
+        records.append((old_generation, keys))
+        if old_generation == 0:
+            del feed_items[keys[0]]
+            metadata[router._build_article_list_cache_key("/fake")].clear()
+            generation += 1
+            return False
+        return True
+
+    monkeypatch.setattr("router.base_router.record_feed_access", record)
+    app = Flask(__name__)
+    app.add_url_rule("/fake", "fake", router.get_rss_xml_response)
+    response = app.test_client().get("/fake")
+    assert response.status_code == 200
+    assert ET.fromstring(response.data).find("./channel/item") is None
+    assert [version for version, _ in records] == [0, 1]
+    assert records[-1][1] == ()

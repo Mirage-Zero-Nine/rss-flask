@@ -1,25 +1,29 @@
 import datetime as dt
 import logging
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from flask import Response
-from datetime import datetime
+from flask import Response, has_request_context, request
 
 from utils.cache_store import (
     FeedItemPayload,
-    cache_is_ready,
+    FeedRenderVersion,
     has_article_body,
+    metadata_list_key,
+    note_access_tracking_gap,
     read_feed_item_from_cache,
     read_feed_items_from_cache,
+    read_feed_render_version,
     read_last_build_time,
     read_metadata_list,
+    record_feed_access,
     write_last_build_time,
     write_metadata_list,
 )
 from utils.feed_item_object import Metadata, FeedItem, generate_cache_key, convert_router_path_to_cache_prefix
 from utils.log_context import reset_current_router, set_current_router
-from utils.rendered_feed_cache import RenderedFeedCache
+from utils.rendered_feed_cache import RenderedFeed, RenderedFeedCache
 from utils.xml_utilities import generate_feed_object_for_new_router
 
 
@@ -118,32 +122,47 @@ class BaseRouter:
         link_filter: str | None = None,
         title_filter: str | None = None,
     ) -> Response:
-        """
-        Read-only entry point of the router.
-        :return: XML feed
-        """
+        """Serve cached RSS and record the articles included in a client GET."""
         cache_key = self.__generate_cache_key_for_router(parameter)
-        version = read_last_build_time(cache_key)
+        article_prefix = convert_router_path_to_cache_prefix(self.router_path)
+        is_get = has_request_context() and request.method == "GET"
 
-        def render() -> tuple[bytes, bool]:
+        def render(version: FeedRenderVersion | None) -> tuple[RenderedFeed, bool]:
             article_list_key = self._build_article_list_cache_key(cache_key)
             metadata = self.__build_metadata_list(read_metadata_list(article_list_key))
             entries = self._build_feed_entries_from_metadata(metadata)
+            last_build = version[0] if version is not None else None
             feed = self._generate_response(
-                last_build_time=version or dt.datetime.now(dt.timezone.utc),
+                last_build_time=last_build or dt.datetime.now(dt.timezone.utc),
                 feed_entries_list=entries,
                 parameter=parameter,
             )
-            xml = feed.rss().encode("utf-8")
-            # A completed refresh can change the data during rendering.
-            current = bool(entries) and read_last_build_time(cache_key) == version
-            return xml, current
+            snapshot = RenderedFeed(feed.rss().encode("utf-8"), tuple(entry.cache_key for entry in entries))
+            current = (
+                bool(entries) and version is not None
+                and read_feed_render_version(cache_key, article_prefix) == version
+            )
+            return snapshot, current
 
-        if version is not None or cache_is_ready():
-            xml = _rendered_feeds.get_or_render(cache_key, version, render)
-        else:
-            xml, _ = render()
-        return Response(xml, content_type="application/rss+xml; charset=utf-8")
+        for _ in range(2):
+            version = read_feed_render_version(cache_key, article_prefix)
+            if version is None:
+                snapshot, _ = render(None)
+                if is_get and snapshot.article_keys:
+                    note_access_tracking_gap()
+            else:
+                snapshot = _rendered_feeds.get_or_render(cache_key, version, lambda version=version: render(version))
+                if is_get and not record_feed_access(article_prefix, version[1], snapshot.article_keys):
+                    # Cleanup won the race before this GET was recorded. Rebuild
+                    # against its new generation instead of serving pruned items.
+                    continue
+            return Response(snapshot.body, content_type="application/rss+xml; charset=utf-8")
+        return Response(status=503)
+
+    def cache_index_key(self, parameter: RouterParameter | None = None) -> str:
+        """Return the exact Redis feed index key, including its suffix."""
+        cache_key = self.__generate_cache_key_for_router(parameter)
+        return metadata_list_key(self._build_article_list_cache_key(cache_key))
 
     def refresh_cache(
         self,

@@ -3,7 +3,7 @@ import os
 
 from apscheduler.executors.pool import ThreadPoolExecutor as APSchedulerExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from utils.router_constants import refresh_period_in_minutes
 from utils.cache_store import acquire_warm_lock, release_warm_lock
@@ -33,7 +33,7 @@ def run_refresh_job(job):
         logging.exception("Scheduler refresh job failed for %s: %s", job["name"], exc)
 
 
-def router_refresh_job_scheduler(jobs):
+def router_refresh_job_scheduler(jobs, *, retention_job=None):
     global _scheduler_started
     if _scheduler_started:
         logging.info("Scheduler already started in this process; skipping duplicate initialization.")
@@ -47,6 +47,11 @@ def router_refresh_job_scheduler(jobs):
         scheduler.start()
         _scheduler_started = True
         _warm_and_schedule_jobs(scheduler, jobs, interval_minutes)
+        if retention_job is not None:
+            scheduler.add_job(
+                retention_job, trigger="cron", hour=4, minute=30, timezone=timezone.utc,
+                id="redis-cache-retention", coalesce=True, max_instances=1, misfire_grace_time=3600,
+            )
     except BaseException:
         # A SIGTERM during synchronous warm-up raises KeyboardInterrupt before
         # the caller receives this handle. Clean up the scheduler here so the

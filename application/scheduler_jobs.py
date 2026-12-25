@@ -1,3 +1,7 @@
+from router.base_router import BaseRouter, RouterParameter
+from utils.cache_retention import RetentionScope
+from utils.feed_item_object import convert_router_path_to_cache_prefix
+
 from application.router_dependencies import (
     apple_developer_news,
     apple_newsroom,
@@ -27,6 +31,7 @@ from application.router_dependencies import (
     wsdot_news_router_path,
     zaobao_router_path_prefix,
     zaobao_realtime,
+    zaobao_region_parameter,
     title_filter,
 )
 
@@ -120,3 +125,40 @@ def build_scheduler_jobs():
             "refresh": lambda: apple_newsroom.refresh_cache(),
         },
     ]
+
+
+def build_retention_scopes() -> tuple[RetentionScope, ...]:
+    """Use the active router keys, including every variant that can share a body."""
+    single_feeds = (
+        apple_developer_news, apple_newsroom, chinese_embassy_news, cnbeta,
+        day_one_blog, jandan_news, meta_tech_blog, sony_alpha_rumors,
+        usgs_earthquake_report, wsdot_news,
+    )
+
+    def scope(
+        router: BaseRouter,
+        parameters: tuple[RouterParameter | None, ...],
+        lock_keys: tuple[str, ...] = (),
+    ) -> RetentionScope:
+        return RetentionScope(
+            prefix=convert_router_path_to_cache_prefix(router.router_path),
+            indexes=tuple(router.cache_index_key(parameter) for parameter in parameters),
+            lock_keys=lock_keys,
+        )
+
+    return (
+        *(scope(router, (None,)) for router in single_feeds),
+        scope(
+            zaobao_realtime,
+            (None, *({"region": region} for region in sorted(zaobao_region_parameter))),
+        ),
+        scope(
+            reuters_news,
+            tuple({"category": category} for category in sorted(reuters_news.combined_categories)),
+            reuters_news.metadata_lock_keys(),
+        ),
+        scope(
+            openai_news,
+            tuple({"category": category} for category in sorted(openai_news.VALID_CATEGORIES)),
+        ),
+    )
