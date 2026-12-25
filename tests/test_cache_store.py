@@ -1,6 +1,8 @@
 import datetime as dt
 import json
 
+import pytest
+
 import utils.cache_store as cache_store
 from utils.cache_store import _merge_metadata_dicts, _metadata_to_dict, metadata_list_key, router_last_build_time_key
 from utils.feed_item_object import Metadata
@@ -137,3 +139,49 @@ def test_metadata_merge_retries_and_only_publishes_rows_with_bodies(monkeypatch)
     assert cache_store.write_metadata_list("feed", rows) == 1
     assert watches == [(index, "good", "blank", "missing")] * 2
     assert [row["cache_key"] for row in json.loads(stored[index])] == ["good", "other", "old"]
+
+
+@pytest.mark.parametrize("current_generation, accepted", [("3", True), ("4", False)])
+def test_failed_access_record_resets_observation_and_checks_for_concurrent_cleanup(
+    monkeypatch, current_generation, accepted,
+):
+    writes = []
+
+    class Client:
+        def eval(self, *args):
+            raise cache_store.redis.ConnectionError("lost reply")
+
+        def time(self):
+            return 1800000000, 0
+
+        def set(self, key, value):
+            writes.append((key, value))
+            return True
+
+        def get(self, key):
+            assert writes == [(cache_store.TRACKING_SINCE_KEY, 1800000000)]
+            assert key == cache_store.generation_key("router_cache:sar")
+            return current_generation
+
+    monkeypatch.setattr(cache_store, "_redis_client", Client())
+    monkeypatch.setattr(cache_store, "_tracking_gap", False)
+    assert cache_store.record_feed_access("router_cache:sar", 3, ("story",)) is accepted
+    assert writes == [(cache_store.TRACKING_SINCE_KEY, 1800000000)]
+    assert cache_store._tracking_reliable()
+
+
+def test_unavailable_tracking_and_observation_reset_require_a_retry(monkeypatch):
+    class Client:
+        def eval(self, *args):
+            raise cache_store.redis.ConnectionError("disconnected")
+
+        def time(self):
+            return 1800000000, 0
+
+        def set(self, key, value):
+            raise cache_store.redis.ConnectionError("disconnected")
+
+    monkeypatch.setattr(cache_store, "_redis_client", Client())
+    monkeypatch.setattr(cache_store, "_tracking_gap", False)
+    assert not cache_store.record_feed_access("router_cache:sar", 3, ("story",))
+    assert not cache_store._tracking_reliable()

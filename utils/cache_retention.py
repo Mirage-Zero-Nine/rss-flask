@@ -68,18 +68,19 @@ def _prune_scope(
     batch_size: int,
     tracking_reliable: Callable[[], bool],
 ) -> Iterator[tuple[int, int, int]]:
-    # Refuse scopes with unexpected indexes. A retired route from that source
-    # may still reference the same bodies.
+    # An incomplete inventory could make a shared body appear orphaned.
     indexes = set(client.scan_iter(match=f"{scope.prefix}*:metadata-list", count=batch_size))
-    if not indexes.issubset(scope.indexes):
-        raise ValueError("Unexpected feed index")
+    if indexes != set(scope.indexes):
+        raise ValueError("Feed index inventory mismatch")
 
     index_snapshot = client.mget(scope.indexes)
     rows_by_index: dict[str, list[dict[str, Any]]] = {}
     reference_dates: dict[str, list[datetime]] = {}
     body_pattern = re.compile(re.escape(scope.prefix) + r":[A-Za-z0-9_-]{1,100}\Z")
     for index, raw in zip(scope.indexes, index_snapshot, strict=True):
-        rows = [] if raw is None else json.loads(raw)
+        if raw is None:
+            raise ValueError("Feed index disappeared or is unreadable")
+        rows = json.loads(raw)
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ValueError("Invalid feed index")
         rows_by_index[index] = rows
@@ -134,8 +135,9 @@ def _prune_scope(
                     if not isinstance(article, dict) or not {"title", "link", "description", "created_time"} <= article.keys():
                         continue
                     date = _date(article.get("created_time"))
-                    if date is not None:
-                        dates.append(date)
+                    if date is None:
+                        continue
+                    dates.append(date)
                 if not dates or max(dates) >= cutoff:
                     continue
                 eligible.add(key)

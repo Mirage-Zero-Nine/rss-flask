@@ -146,12 +146,16 @@ It removes an article only when its publication date is older than 30 days
 and no client has received it in an RSS response in the previous 30 days.
 The initial 30-day observation period is persisted in Redis so existing data
 receives a full window of tracking. If access tracking fails, the observation
-period restarts when Redis is available. Undated articles are kept.
+period restarts when Redis is available. Cleanup skips a source if any feed
+index is missing or unexpected. An undated body is kept even if its feed
+metadata has a date.
 
 Only a successful RSS GET records the article keys included in the response,
 including when the rendered XML is cached. Article links go to the publishers.
 A client that continues fetching a full feed keeps the entries included in
-that feed active.
+that feed active. If the server cannot confirm that the returned articles
+are protected from cleanup, it retries once and returns HTTP 503 if the
+second attempt also fails.
 
 Cleanup removes an eligible body and its references from all declared feed
 variants in the same Redis transaction. It leaves last-build timestamps in
@@ -184,7 +188,7 @@ are retained.
 Apple Newsroom accepts ISO 8601 Atom dates as well as RFC 2822 RSS dates.
 Article publication dates take precedence over Atom update timestamps. During
 refresh, cached articles with missing dates are repaired without replacing their
-content. RSS requests remain read-only.
+content. RSS requests record access without modifying article content.
 
 ### Parameterized Routes
 

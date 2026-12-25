@@ -277,3 +277,19 @@ def test_feed_rerenders_if_cleanup_happens_before_access_is_recorded(monkeypatch
     assert ET.fromstring(response.data).find("./channel/item") is None
     assert [version for version, _ in records] == [0, 1]
     assert records[-1][1] == ()
+
+
+def test_get_retries_then_rejects_populated_feed_without_a_cache_version(monkeypatch):
+    router = FakeRouter()
+    install_memory_cache(monkeypatch)
+    assert router.refresh_cache(force=True)
+    monkeypatch.setattr("router.base_router.read_feed_render_version", lambda *_: None)
+    gaps = []
+    monkeypatch.setattr("router.base_router.note_access_tracking_gap", lambda: gaps.append(True))
+    app = Flask(__name__)
+    app.add_url_rule("/fake", "fake", router.get_rss_xml_response)
+    response = app.test_client().get("/fake")
+
+    assert response.status_code == 503
+    assert not response.data
+    assert len(gaps) == 2

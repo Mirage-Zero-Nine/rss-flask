@@ -320,12 +320,12 @@ def _restore_tracking_observation(client: redis.Redis) -> None:
 
 
 def record_feed_access(article_prefix: str, generation: int, article_keys: tuple[str, ...]) -> bool:
-    """Record the articles in a GET. Return false if cleanup invalidated the render."""
+    """Protect articles in a GET. Return false if the caller must retry."""
     if not article_keys:
         return True
     if _redis_client is None:
         note_access_tracking_gap()
-        return True
+        return False
     try:
         if not _tracking_reliable():
             _restore_tracking_observation(_redis_client)
@@ -337,7 +337,14 @@ def record_feed_access(article_prefix: str, generation: int, article_keys: tuple
         note_access_tracking_gap()
         logging.warning("Redis feed access tracking failed (%s); cleanup observation will restart",
                         type(exc).__name__)
-        return True
+        # Persist a new observation window before serving an untracked GET.
+        # This invalidates a cleaner's WATCH even if it already checked the
+        # local flag. If cleanup committed first, discard the old render.
+        try:
+            _restore_tracking_observation(_redis_client)
+            return int(_redis_client.get(generation_key(article_prefix)) or 0) == generation
+        except (redis.RedisError, ValueError):
+            return False
 
 
 def run_cache_retention(scopes: "Iterable[RetentionScope]") -> None:

@@ -150,11 +150,11 @@ class BaseRouter:
                 snapshot, _ = render(None)
                 if is_get and snapshot.article_keys:
                     note_access_tracking_gap()
+                    continue
             else:
                 snapshot = _rendered_feeds.get_or_render(cache_key, version, lambda version=version: render(version))
                 if is_get and not record_feed_access(article_prefix, version[1], snapshot.article_keys):
-                    # Cleanup won the race before this GET was recorded. Rebuild
-                    # against its new generation instead of serving pruned items.
+                    # Retry if tracking failed or cleanup invalidated the render.
                     continue
             return Response(snapshot.body, content_type="application/rss+xml; charset=utf-8")
         return Response(status=503)

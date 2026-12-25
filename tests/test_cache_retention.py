@@ -295,6 +295,52 @@ def test_unexpected_index_makes_scope_skip_without_deleting():
     assert key in client.data
 
 
+@pytest.mark.parametrize("missing_at", ["scan", "read"])
+def test_incomplete_index_inventory_never_turns_a_shared_body_into_an_orphan(missing_at, monkeypatch):
+    now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+    client = FakeRedis(now)
+    seed(client, now)
+    world = "router_cache:reuters-world:feed:metadata-list"
+    business = "router_cache:reuters-business:feed:metadata-list"
+    key = "router_cache:reuters:shared"
+    old = int(now.timestamp()) - RETENTION_SECONDS - 10
+    put_index(client, world, [])
+    client.data[key] = body(key, old)
+    if missing_at == "read":
+        put_index(client, business, [{"cache_key": key, "created_time": old}])
+        read = client.mget
+
+        def lose_index(keys):
+            client.data.pop(business, None)
+            return read(keys)
+
+        monkeypatch.setattr(client, "mget", lose_index)
+
+    result = retention.prune_cache(client, [scope(world, business)])
+
+    assert result.skipped_scopes == 1
+    assert result.removed_bodies == 0
+    assert key in client.data
+
+
+@pytest.mark.parametrize("published", [None, "unknown"])
+def test_old_metadata_alone_cannot_expire_an_undated_body(published):
+    now = datetime(2026, 12, 24, tzinfo=timezone.utc)
+    client = FakeRedis(now)
+    seed(client, now)
+    index = "router_cache:reuters:feed:metadata-list"
+    key = "router_cache:reuters:undated"
+    old = int(now.timestamp()) - RETENTION_SECONDS - 10
+    put_index(client, index, [{"cache_key": key, "created_time": old}])
+    client.data[key] = body(key, published)
+    before = client.data.copy()
+
+    result = retention.prune_cache(client, [scope(index)])
+
+    assert result.removed_rows == result.removed_bodies == 0
+    assert client.data == before
+
+
 @pytest.mark.parametrize("mutation", ["access", "body"])
 def test_change_after_watch_aborts_transaction_and_preserves_data(mutation):
     now = datetime(2026, 12, 24, tzinfo=timezone.utc)
