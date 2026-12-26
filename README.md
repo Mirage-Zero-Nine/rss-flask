@@ -44,11 +44,17 @@ Supported configuration values:
 - `RSS_GATEWAY_REDIS_URL` (optional gateway override)
 - `RSS_SCHEDULER_REFRESH_PERIOD_MINUTES`
 - `RSS_CACHE_RETENTION_ENABLED`
+- `RSS_LOG_DIR`
+- `RSS_LOG_RETENTION_DAYS`
 - `rss_redis_url` in `config.yml`
 - `scheduler_refresh_period_in_minutes` in `config.yml`
 - `router_refresh_periods` in `config.yml` - per-router refresh period in minutes
 
 Environment variables take precedence over `config.yml`.
+
+Application file logs rotate daily in UTC. The default retention is 14 days.
+Set `RSS_LOG_RETENTION_DAYS=0` to keep application log files indefinitely.
+Docker and systemd manage their own log retention.
 
 ### Full `config.yml` Example
 
