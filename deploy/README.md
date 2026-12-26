@@ -35,6 +35,12 @@ host port. The templates inspect that external network before every worker run
 and remove a stale same-name worker container first, so a failed Docker
 invocation cannot leave the next run blocked.
 
+Application file logs in `RSS_LOG_DIR` rotate daily in UTC and are retained
+for 14 days by default. Set `RSS_LOG_RETENTION_DAYS` to the desired number of
+days, or set it to `0` for unlimited file retention. Set this in both env files
+when the gateway and workers share a persistent log directory. The Docker log
+driver and systemd journal have separate retention settings.
+
 `RSS_GATEWAY_REDIS_URL`, when present, overrides `RSS_REDIS_URL` for the
 gateway. The worker env owns `RSS_CACHE_RETENTION_ENABLED`; it must remain `0`
 for shadow validation. Cleaner `--apply` additionally refuses to run unless

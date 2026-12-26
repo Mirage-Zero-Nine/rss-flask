@@ -11,6 +11,7 @@ from pathlib import Path
 import yaml
 
 _root_dir = Path(__file__).resolve().parents[1]
+_logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -28,11 +29,11 @@ def load_config() -> dict:
         try:
             with open(config_path) as config_file:
                 config_data = yaml.safe_load(config_file) or {}
-                logging.debug(f"Loaded config.yml from {config_path}")
+                _logger.debug("Loaded config.yml from %s", config_path)
         except yaml.YAMLError as exc:
-            logging.warning("Failed to parse config.yml at %s: %s", config_path, exc)
+            _logger.warning("Failed to parse config.yml at %s: %s", config_path, exc)
     else:
-        logging.warning(
+        _logger.warning(
             "config.yml not found at %s or %s, using defaults.",
             _root_dir / "config.yml",
             Path.cwd() / "config.yml",
