@@ -15,6 +15,7 @@ from utils.router_constants import (
     last_build_time_ttl_seconds,
     warm_lock_ttl_seconds,
 )
+from utils.worker_lease import current_lease
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -59,15 +60,24 @@ def _create_redis_client(redis_url: str) -> redis.Redis:
     )
 
 
-try:
-    logging.info("Connecting to Redis cache")
-    _redis_client = _create_redis_client(DEFAULT_REDIS_URL)
-    _redis_client.ping()  # verify connectivity at import time
-    logging.info("Redis connected successfully")
-except redis.RedisError as exc:
-    logging.warning("Unable to connect to redis: %s", exc)
-    logging.warning("Redis is unavailable; cache functions will be no-ops.")
-    _redis_client = None
+_redis_client: redis.Redis | None = _create_redis_client(DEFAULT_REDIS_URL)
+
+
+def worker_redis_client() -> redis.Redis:
+    if _redis_client is None or not _redis_client.ping():
+        raise redis.ConnectionError("The RSS worker cannot reach Redis")
+    return _redis_client
+
+
+def _set_cache_value(key: str, value: str, **options: Any) -> bool:
+    if _redis_client is None:
+        return False
+    lease = current_lease()
+    if lease is None:
+        return bool(_redis_client.set(key, value, **options))
+    written = lease.set(key, value, **options)
+    lease.changed |= written
+    return written
 
 def _has_client() -> bool:
     return _redis_client is not None
@@ -156,15 +166,18 @@ def write_metadata_list(cache_key: str, metadata_list: list[Any]) -> int:
         return 0
 
     index_key = metadata_list_key(cache_key)
+    lease = current_lease()
     for _ in range(_METADATA_WRITE_ATTEMPTS):
         try:
             with _redis_client.pipeline() as pipe:
                 # A refresh or retention cleanup may change the index or a
                 # body between verification and publication. Retry the merge.
                 pipe.watch(index_key, *article_keys)
+                if lease is not None:
+                    lease.watch(pipe)
                 raw_index = pipe.get(index_key)
                 existing = _decode_metadata_list(raw_index) if raw_index is not None else []
-                payloads = _read_article_batches(pipe, article_keys)
+                payloads = read_article_payloads(pipe, article_keys)
                 available_keys = {
                     key for key, payload in zip(article_keys, payloads, strict=True)
                     if payload is not None and has_article_body(payload.get("description"))
@@ -175,12 +188,18 @@ def write_metadata_list(cache_key: str, metadata_list: list[Any]) -> int:
                 pipe.multi()
                 pipe.set(index_key, json.dumps(_merge_metadata_dicts(existing, publishable)))
                 pipe.execute()
+                if lease is not None:
+                    lease.changed = True
                 return len(publishable)
         except redis.WatchError:
             continue
         except (redis.RedisError, TypeError, ValueError) as exc:
+            if lease is not None:
+                raise
             _log_error("write metadata list", exc)
             return 0
+    if lease is not None:
+        raise redis.WatchError(f"RSS index changed during publication for {index_key}")
     logging.warning("Redis metadata changed during publication for key=%s; will retry on refresh", cache_key)
     return 0
 
@@ -191,8 +210,10 @@ def replace_metadata_list(cache_key: str, metadata_list: list[Any]) -> bool:
 
     try:
         payload = json.dumps([_metadata_to_dict(metadata) for metadata in metadata_list])
-        return bool(_redis_client.set(metadata_list_key(cache_key), payload))
+        return _set_cache_value(metadata_list_key(cache_key), payload)
     except (redis.RedisError, TypeError) as exc:
+        if current_lease() is not None:
+            raise
         _log_error("replace metadata list", exc)
         return False
 
@@ -207,12 +228,19 @@ def acquire_cache_lock(lock_name: str, ttl_seconds: int = 120) -> str | None:
 
     token = uuid.uuid4().hex
     lock_key = cache_lock_key(lock_name)
+    lease = current_lease()
     try:
-        result = _redis_client.set(lock_key, token, nx=True, ex=ttl_seconds)
+        result = (
+            lease.set(lock_key, token, nx=True, ex=ttl_seconds)
+            if lease is not None
+            else _redis_client.set(lock_key, token, nx=True, ex=ttl_seconds)
+        )
         if result is True or result == 1:
             return token
         return None
     except redis.RedisError as exc:
+        if lease is not None:
+            raise
         logging.warning("Failed to acquire cache lock for %s: %s. Allowing local execution.", lock_name, exc)
         return _NO_REDIS_LOCK_TOKEN
 
@@ -372,8 +400,10 @@ def write_last_build_time(cache_key: str, last_build_time: datetime, ttl_seconds
 
     try:
         value = last_build_time.isoformat() if isinstance(last_build_time, datetime) else str(last_build_time)
-        _redis_client.set(router_last_build_time_key(cache_key), value, ex=ttl_seconds)
+        _set_cache_value(router_last_build_time_key(cache_key), value, ex=ttl_seconds)
     except redis.RedisError as exc:
+        if current_lease() is not None:
+            raise
         _log_error("write last build time", exc)
 
 
@@ -389,8 +419,10 @@ def write_feed_item_to_cache(key: str, payload: FeedItemPayload) -> bool:
         return False
 
     try:
-        return bool(_redis_client.set(key, json.dumps(payload)))
+        return _set_cache_value(key, json.dumps(payload))
     except (redis.RedisError, TypeError) as exc:
+        if current_lease() is not None:
+            raise
         _log_error("write feed item", exc)
         return False
 
@@ -409,9 +441,10 @@ def _decode_article(key: str, raw: str | None) -> FeedItemPayload | None:
     return cast(FeedItemPayload, payload)
 
 
-def _read_article_batches(
+def read_article_payloads(
     client: redis.Redis, keys: list[str],
 ) -> list[FeedItemPayload | None]:
+    """Read ordered batches and let Redis failures reach the publisher."""
     payloads = []
     for start in range(0, len(keys), _ARTICLE_READ_BATCH_SIZE):
         batch = keys[start:start + _ARTICLE_READ_BATCH_SIZE]
@@ -426,7 +459,7 @@ def read_feed_items_from_cache(keys: list[str]) -> list[FeedItemPayload | None] 
     if _redis_client is None:
         return None
     try:
-        return _read_article_batches(_redis_client, keys)
+        return read_article_payloads(_redis_client, keys)
     except redis.RedisError as exc:
         _log_error("read feed item batch", exc)
         return None

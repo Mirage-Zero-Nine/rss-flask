@@ -23,7 +23,6 @@ EXPOSE 5000
 
 ENV FLASK_APP=app.py
 ENV FLASK_RUN_HOST=0.0.0.0
-ENV RSS_REDIS_URL=redis://redis-cache:6379/0
 ENV RSS_LOG_DIR=/logs
 
 RUN groupadd --gid 10001 rss && useradd --uid 10001 --gid 10001 --no-create-home rss && \
@@ -31,6 +30,8 @@ RUN groupadd --gid 10001 rss && useradd --uid 10001 --gid 10001 --no-create-home
 
 USER 10001:10001
 STOPSIGNAL SIGTERM
+# The gateway keeps this image health check. One-shot worker units pass
+# --no-healthcheck because they do not open an HTTP listener.
 HEALTHCHECK --interval=30s --timeout=8s --start-period=600s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:5000/health/ready', timeout=5).close()"]
 CMD ["python", "-m", "application.server"]

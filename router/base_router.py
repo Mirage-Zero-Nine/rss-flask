@@ -1,5 +1,6 @@
 import datetime as dt
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -164,6 +165,26 @@ class BaseRouter:
         cache_key = self.__generate_cache_key_for_router(parameter)
         return metadata_list_key(self._build_article_list_cache_key(cache_key))
 
+    def refresh_due(self, parameter: RouterParameter | None = None) -> bool:
+        last_build = read_last_build_time(self.__generate_cache_key_for_router(parameter))
+        return (
+            last_build is None
+            or self.__check_if_meet_refresh_time(last_build.timestamp())
+            or not self._read_cached_metadata_dicts(parameter)
+        )
+
+    def render_cached_rss(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        parameter: RouterParameter | None,
+        last_build_time: dt.datetime,
+        read_items: Callable[[list[str]], list[FeedItemPayload | None] | None],
+    ) -> bytes:
+        """Build a complete feed from cached rows and bodies without fetching."""
+        entries = self._build_feed_entries_from_metadata(self.__build_metadata_list(rows), read_items)
+        return self._generate_response(last_build_time, entries, parameter).rss().encode("utf-8")
+
     def refresh_cache(
         self,
         parameter: RouterParameter | None = None,
@@ -202,7 +223,6 @@ class BaseRouter:
                 "Router %s refresh returned 0 articles for parameter=%s; keeping cached metadata",
                 self.router_path, parameter,
             )
-            write_last_build_time(cache_key, dt.datetime.now(dt.timezone.utc))
             return False
 
         for article_metadata in article_metadata_list:
@@ -310,12 +330,16 @@ class BaseRouter:
             if parsed_published is not None:
                 entry.created_time = parsed_published
 
-    def _build_feed_entries_from_metadata(self, article_metadata_list: list[Metadata]) -> list[FeedItem]:
+    def _build_feed_entries_from_metadata(
+        self,
+        article_metadata_list: list[Metadata],
+        read_items: Callable[[list[str]], list[FeedItemPayload | None] | None] | None = None,
+    ) -> list[FeedItem]:
         if not article_metadata_list:
             return []
 
         keys = [metadata.cache_key for metadata in article_metadata_list]
-        payloads = read_feed_items_from_cache(keys)
+        payloads = (read_items or read_feed_items_from_cache)(keys)
         if payloads is None:
             return []
 
@@ -409,7 +433,8 @@ class BaseRouter:
             if missing:
                 logging.error("Router %s metadata dict missing required fields %s: %s", self.router_path, missing, metadata_dict)
                 continue
-            if "json_name" in metadata_dict and "cache_key" not in metadata_dict:
-                metadata_dict["cache_key"] = metadata_dict.pop("json_name")
-            metadata_objects.append(Metadata(**metadata_dict))
+            data = dict(metadata_dict)
+            if "json_name" in data:
+                data.setdefault("cache_key", data.pop("json_name"))
+            metadata_objects.append(Metadata(**data))
         return metadata_objects

@@ -1,4 +1,5 @@
 import logging
+from bisect import bisect_right
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -9,6 +10,7 @@ from utils.cache_store import has_article_body, read_feed_items_from_cache
 from utils.feed_item_object import FeedItem, Metadata, convert_router_path_to_cache_prefix
 from utils.get_link_content import get_link_content_with_bs_no_params
 from utils.time_converter import convert_time_with_pattern
+from utils.worker_lease import current_lease
 
 
 class SonyAlphaRumorsRouter(RouterForRssFeed):
@@ -76,9 +78,18 @@ class SonyAlphaRumorsRouter(RouterForRssFeed):
         ]
         if not candidates:
             return
-        start = self._historical_repair_cursor % len(candidates)
+        lease = current_lease()
+        cursor_key = f"rss_flask:worker:repair_cursor:{self.router_path}"
+        if lease is None:
+            start = self._historical_repair_cursor % len(candidates)
+        else:
+            previous = lease.client.get(cursor_key) or ""
+            start = bisect_right(candidates, previous) % len(candidates)
         selected = (candidates[start:] + candidates[:start])[:self._historical_repair_limit]
-        self._historical_repair_cursor = (start + len(selected)) % len(candidates)
+        if lease is None:
+            self._historical_repair_cursor = (start + len(selected)) % len(candidates)
+        else:
+            lease.set(cursor_key, selected[-1])
 
         for key, row in selected:
             metadata = Metadata(

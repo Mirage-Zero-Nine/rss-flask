@@ -41,10 +41,13 @@ class OpenAINewsRouter(BaseRouter):
     def warm_all_categories(self):
         self._with_shared_feed(lambda category: self.warm_cache(parameter={"category": category}))
 
-    def refresh_all_categories(self):
-        self._with_shared_feed(lambda category: self.refresh_cache(parameter={"category": category}))
+    def refresh_all_categories(self, categories=None):
+        return any(self._with_shared_feed(
+            lambda category: self.refresh_cache(parameter={"category": category}),
+            categories,
+        ))
 
-    def _with_shared_feed(self, per_category_action):
+    def _with_shared_feed(self, per_category_action, categories=None):
         """Parse the OpenAI RSS feed once and dispatch all categories.
 
         Stashes the parsed feed on the instance so each category's
@@ -63,8 +66,10 @@ class OpenAINewsRouter(BaseRouter):
         )
         self._cached_feed = parsed_feed
         try:
-            for category in self.VALID_CATEGORIES:
+            return [
                 per_category_action(category)
+                for category in (self.VALID_CATEGORIES if categories is None else categories)
+            ]
         finally:
             self._cached_feed = None
 

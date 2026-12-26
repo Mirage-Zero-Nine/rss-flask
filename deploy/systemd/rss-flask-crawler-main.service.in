@@ -1,0 +1,14 @@
+[Unit]
+Description=RSS Flask main crawler (one shot)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=14min
+KillMode=control-group
+ExecStartPre=/usr/bin/docker network inspect @RSS_FLASK_NETWORK@
+ExecStartPre=-/usr/bin/docker rm -f @RSS_FLASK_CRAWLER_MAIN_CONTAINER@
+ExecStart=/usr/bin/docker run --rm --init --name @RSS_FLASK_CRAWLER_MAIN_CONTAINER@ --network @RSS_FLASK_NETWORK@ --env-file @RSS_FLASK_WORKER_ENV_FILE@ --memory=2g --cpus=2 --pids-limit=256 --no-healthcheck @RSS_FLASK_IMAGE@ python -m application.crawler --lane main
+ExecStopPost=-/usr/bin/docker rm -f @RSS_FLASK_CRAWLER_MAIN_CONTAINER@

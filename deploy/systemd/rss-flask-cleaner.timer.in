@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the RSS Flask cleaner daily at 04:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=true
+Unit=rss-flask-cleaner.service
+
+[Install]
+WantedBy=timers.target
