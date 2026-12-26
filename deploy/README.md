@@ -9,6 +9,20 @@ Flask/Waitress gateway. The crawler and cleaner templates override that
 command for short-lived containers. Worker containers publish no HTTP port and
 disable the image health check with `--no-healthcheck`.
 
+## Redis image
+
+Use Redis Server 8.12.2 for a new Docker deployment. The reference image
+includes both ARM64 and AMD64:
+
+```sh
+docker pull redis:8.12.2-trixie@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+```
+
+The application connects to a separately managed Redis instance through
+RESP2. When upgrading an existing instance, keep a verified backup from the
+old version and test the upgrade on an isolated cache. For a Redis rollback,
+restore that backup with the previous server version.
+
 ## Configuration
 
 Copy the two example env files to a protected directory outside this checkout.
