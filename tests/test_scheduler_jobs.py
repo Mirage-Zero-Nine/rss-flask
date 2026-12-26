@@ -1,27 +1,19 @@
-from application.scheduler_jobs import build_retention_scopes, build_scheduler_jobs
+from application.feed_publication import feed_groups
+from application.scheduler_jobs import build_scheduler_jobs
 
 
-def test_apnews_jobs_removed():
-    jobs = build_scheduler_jobs()
-    assert not any(job["name"].startswith("/apnews") for job in jobs)
-
-
-def test_scheduler_jobs_have_unique_names():
-    jobs = build_scheduler_jobs()
-    names = [job["name"] for job in jobs]
-    assert len(names) == len(set(names)), f"duplicate job names: {names}"
-
-
-def test_scheduler_jobs_each_have_warmup_and_refresh_callables():
-    jobs = build_scheduler_jobs()
-    assert jobs, "expected at least one scheduler job"
-    for job in jobs:
-        assert callable(job.get("warmup")), f"job {job['name']} missing warmup"
-        assert callable(job.get("refresh")), f"job {job['name']} missing refresh"
+def test_job_catalog_preserves_active_routes_and_yahoo_lane():
+    jobs = [job for group in feed_groups() for job in build_scheduler_jobs(group)]
+    names = [job.name for job in jobs]
+    assert len(names) == len(set(names)) == 17
+    assert not any(name.startswith("/apnews") for name in names)
+    assert [job.name for job in jobs if job.yahoo] == ["/reuters/yahoo-source"]
+    assert names.index("/reuters/yahoo-source") < names.index("/reuters/world")
+    assert names.count("/openai-news") == 1
 
 
 def test_retention_scope_lists_all_served_variants_and_shared_writer_locks():
-    scopes = {scope.prefix: scope for scope in build_retention_scopes()}
+    scopes = {group.scope.prefix: group.scope for group in feed_groups()}
     indexes = [index for scope in scopes.values() for index in scope.indexes]
     assert len(indexes) == len(set(indexes)) == 24
     assert len(scopes["router_cache:openai-news"].indexes) == 9

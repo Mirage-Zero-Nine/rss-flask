@@ -1,0 +1,14 @@
+[Unit]
+Description=RSS Flask Yahoo fallback crawler (one shot)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=110s
+KillMode=control-group
+ExecStartPre=/usr/bin/docker network inspect @RSS_FLASK_NETWORK@
+ExecStartPre=-/usr/bin/docker rm -f @RSS_FLASK_CRAWLER_YAHOO_CONTAINER@
+ExecStart=/usr/bin/docker run --rm --init --name @RSS_FLASK_CRAWLER_YAHOO_CONTAINER@ --network @RSS_FLASK_NETWORK@ --env-file @RSS_FLASK_WORKER_ENV_FILE@ --memory=@RSS_FLASK_WORKER_MEMORY@ --cpus=@RSS_FLASK_WORKER_CPUS@ --pids-limit=256 --no-healthcheck @RSS_FLASK_IMAGE@ python -m application.crawler --lane yahoo
+ExecStopPost=-/usr/bin/docker rm -f @RSS_FLASK_CRAWLER_YAHOO_CONTAINER@

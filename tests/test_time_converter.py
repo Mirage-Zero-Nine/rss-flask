@@ -6,7 +6,9 @@ The shift_hours convention is:
 """
 
 import datetime as dt
+import time
 
+import pytest
 import pytz
 
 from utils.time_converter import (
@@ -46,18 +48,13 @@ def test_convert_time_with_pattern_handles_day_boundary_when_shift_is_positive()
 
 
 def test_convert_millisecond_to_datetime_returns_utc_aware_datetime():
-    # 2026-05-13 10:30:00 UTC == 1778833800000 ms
-    epoch_ms = int(dt.datetime(2026, 5, 13, 10, 30, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
+    expected = dt.datetime(2026, 5, 13, 10, 30, 0, tzinfo=pytz.UTC)
+    epoch_ms = int(expected.timestamp() * 1000)
 
     result = convert_millisecond_to_datetime(epoch_ms)
 
+    assert result == expected
     assert result.tzinfo is pytz.UTC
-    # Compare against the expected UTC datetime; system local time is irrelevant
-    # because the function reconstructs the wall-clock fields as if local was UTC,
-    # which is the existing intentional behavior (no shift = UTC=local on the host).
-    assert isinstance(result, dt.datetime)
-    assert result.year == 2026
-    assert result.month == 5
 
 
 def test_convert_millisecond_to_datetime_with_format_is_naive():
@@ -69,6 +66,25 @@ def test_convert_millisecond_to_datetime_with_format_is_naive():
     # render it as a plain string without an embedded timezone.
     assert result.tzinfo is None
     assert isinstance(result, dt.datetime)
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires runtime time zone switching")
+def test_millisecond_converters_are_independent_of_host_timezone(monkeypatch):
+    epoch_ms = "1778833800123"
+
+    try:
+        with monkeypatch.context() as local_env:
+            for zone in ("UTC", "America/Los_Angeles"):
+                local_env.setenv("TZ", zone)
+                time.tzset()
+
+                aware_result = convert_millisecond_to_datetime(epoch_ms)
+                naive_result = convert_millisecond_to_datetime_with_format(epoch_ms)
+
+                assert aware_result == dt.datetime(2026, 5, 15, 8, 30, 0, tzinfo=pytz.UTC)
+                assert naive_result == dt.datetime(2026, 5, 15, 8, 30, 0)
+    finally:
+        time.tzset()
 
 
 def test_convert_millisecond_to_datetime_accepts_string_input():

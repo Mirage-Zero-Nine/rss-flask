@@ -31,21 +31,12 @@ def convert_wsdot_news_time(time_string, format_string):
 
 
 def convert_millisecond_to_datetime(millisecond_string, shift_hours=0):
-    converted_time = dt.datetime.fromtimestamp(int(millisecond_string) / 1000)
+    converted_time = dt.datetime.fromtimestamp(int(millisecond_string) / 1000, tz=pytz.UTC)
     converted_time = converted_time - dt.timedelta(hours=shift_hours)
-    converted_time_with_timezone = dt.datetime(converted_time.year,
-                                               converted_time.month,
-                                               converted_time.day,
-                                               converted_time.hour,
-                                               converted_time.minute,
-                                               converted_time.second,
-                                               0,
-                                               pytz.UTC)
-    return converted_time_with_timezone
+    return converted_time.replace(microsecond=0)
 
 
 def convert_millisecond_to_datetime_with_format(millisecond_string, shift_hours=0):
-    # converted_time_with_timezone = convert_millisecond_to_datetime(millisecond_string, shift_hours)
-    converted_time = dt.datetime.fromtimestamp(round(int(millisecond_string) / 1000))
+    converted_time = dt.datetime.fromtimestamp(round(int(millisecond_string) / 1000), tz=pytz.UTC)
     converted_time = converted_time - dt.timedelta(hours=shift_hours)
-    return converted_time
+    return converted_time.replace(tzinfo=None)
