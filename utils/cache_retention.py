@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -29,6 +29,31 @@ class RetentionResult:
     removed_orphans: int = 0
     skipped_scopes: int = 0
     seeded_tracking: bool = False
+
+
+@dataclass(frozen=True)
+class PublicationRetentionPlan:
+    """Read-only age-only cleanup proposal for one complete source scope.
+
+    ``index_values`` contains the exact values read from Redis.  ``updates``
+    contains only indexes whose rows would change; callers can therefore use
+    it directly for a guarded publication transaction without accidentally
+    rewriting an unchanged index.  No Redis mutation is performed while
+    creating this object.
+    """
+
+    index_values: dict[str, str]
+    updates: dict[str, list[dict[str, Any]]]
+    eligible_bodies: frozenset[str]
+    remaining_items: dict[str, list[dict[str, Any]]]
+    removed_rows: int = 0
+    removed_bodies: int = 0
+
+
+def _as_text(value: Any) -> str | None:
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return value if isinstance(value, str) else None
 
 
 def _date(value: Any) -> datetime | None:
@@ -58,6 +83,156 @@ def _row_key(row: dict[str, Any]) -> str:
     if not isinstance(key, str):
         raise ValueError("Feed row has no article key")
     return key
+
+
+def _publication_inventory(
+    client: redis.Redis, scope: RetentionScope, batch_size: int = 128,
+    *, scan_orphans: bool = True,
+) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]], set[str]]:
+    """Read and validate a scope's complete index inventory and body keys."""
+    indexes = set(client.scan_iter(match=f"{scope.prefix}*:metadata-list", count=batch_size))
+    indexes = {_as_text(key) for key in indexes}
+    if None in indexes or indexes != set(scope.indexes):
+        raise ValueError("Feed index inventory mismatch")
+    raw_values = client.mget(scope.indexes)
+    index_values: dict[str, str] = {}
+    rows_by_index: dict[str, list[dict[str, Any]]] = {}
+    body_pattern = re.compile(re.escape(scope.prefix) + r":[A-Za-z0-9_-]{1,100}\Z")
+    for index, raw in zip(scope.indexes, raw_values, strict=True):
+        text = _as_text(raw)
+        if text is None:
+            raise ValueError("Feed index disappeared or is unreadable")
+        try:
+            rows = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid feed index") from exc
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("Invalid feed index")
+        for row in rows:
+            key = _row_key(row)
+            if not body_pattern.fullmatch(key):
+                raise ValueError("Unexpected article reference")
+        index_values[index] = text
+        rows_by_index[index] = rows
+    if scan_orphans:
+        body_keys = {
+            key for key in (_as_text(value) for value in client.scan_iter(match=f"{scope.prefix}:*", count=batch_size))
+            if key is not None and body_pattern.fullmatch(key)
+        }
+    else:
+        body_keys = {
+            _row_key(row) for rows in rows_by_index.values() for row in rows
+        }
+    return index_values, rows_by_index, body_keys
+
+
+def _publication_body_date(raw: Any) -> datetime | None:
+    try:
+        payload = json.loads(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not {"title", "link", "description", "created_time"} <= payload.keys():
+        return None
+    return _date(payload["created_time"])
+
+
+def _utc(cutoff: datetime) -> datetime:
+    return cutoff.replace(tzinfo=timezone.utc) if cutoff.tzinfo is None else cutoff.astimezone(timezone.utc)
+
+
+def plan_publication_retention(
+    client: redis.Redis,
+    scope: RetentionScope,
+    cutoff: datetime,
+    *,
+    scan_orphans: bool = True,
+) -> PublicationRetentionPlan:
+    """Use the newest known date and keep any present, undated body."""
+    cutoff = _utc(cutoff)
+    index_values, rows_by_index, scanned_bodies = _publication_inventory(
+        client, scope, scan_orphans=scan_orphans,
+    )
+    references: dict[str, list[datetime]] = {}
+    for rows in rows_by_index.values():
+        for row in rows:
+            dates = references.setdefault(_row_key(row), [])
+            date = _date(row.get("created_time"))
+            if date is not None:
+                dates.append(date)
+
+    keys = sorted(set(references) | scanned_bodies)
+    eligible_rows = set()
+    eligible_bodies = set()
+    for start in range(0, len(keys), 128):
+        batch = keys[start:start + 128]
+        for key, raw in zip(batch, client.mget(batch), strict=True):
+            dates = list(references.get(key, ()))
+            if raw is not None:
+                date = _publication_body_date(raw)
+                if date is None:
+                    continue
+                dates.append(date)
+            if dates and max(dates) < cutoff:
+                eligible_rows.add(key)
+                if raw is not None:
+                    eligible_bodies.add(key)
+
+    remaining = {
+        index: [row for row in rows if _row_key(row) not in eligible_rows]
+        for index, rows in rows_by_index.items()
+    }
+    updates = {
+        index: rows for index, rows in remaining.items() if len(rows) != len(rows_by_index[index])
+    }
+    return PublicationRetentionPlan(
+        index_values=index_values,
+        updates=updates,
+        eligible_bodies=frozenset(eligible_bodies),
+        remaining_items=remaining,
+        removed_rows=sum(len(rows_by_index[index]) - len(rows) for index, rows in updates.items()),
+        removed_bodies=len(eligible_bodies),
+    )
+
+
+def delete_expired_bodies(
+    client: redis.Redis,
+    scope: RetentionScope,
+    cutoff: datetime,
+    candidate_keys: Collection[str],
+    *,
+    guard: Callable[[redis.client.Pipeline], None],
+    batch_size: int = 128,
+) -> int:
+    """Unlink only unreferenced, dated bodies under the source scope guard."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if not candidate_keys:
+        return 0
+    cutoff = _utc(cutoff)
+    index_values, _, referenced = _publication_inventory(
+        client, scope, batch_size, scan_orphans=False,
+    )
+    body_pattern = re.compile(re.escape(scope.prefix) + r":[A-Za-z0-9_-]{1,100}\Z")
+    candidates = sorted(key for key in set(candidate_keys) - referenced if body_pattern.fullmatch(key))
+    removed = 0
+    for start in range(0, len(candidates), batch_size):
+        batch = candidates[start:start + batch_size]
+        with client.pipeline() as pipe:
+            pipe.watch(*scope.indexes, *scope.lock_keys, *batch)
+            if [_as_text(raw) for raw in pipe.mget(scope.indexes)] != list(index_values.values()):
+                raise redis.WatchError("RSS indexes changed before unlink")
+            if scope.lock_keys and pipe.exists(*scope.lock_keys):
+                raise redis.WatchError("A legacy writer holds the source lock")
+            expired = [
+                key for key, raw in zip(batch, pipe.mget(batch), strict=True)
+                if (date := _publication_body_date(raw)) is not None and date < cutoff
+            ]
+            if expired:
+                guard(pipe)
+                pipe.multi()
+                pipe.unlink(*expired)
+                removed += int(pipe.execute()[0])
+    return removed
 
 
 def _prune_scope(

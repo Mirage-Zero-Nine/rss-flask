@@ -1,6 +1,5 @@
 # Runtime lock for Docker/application installs.
 # Keep this file fully pinned, including transitive runtime dependencies.
-APScheduler==3.11.4
 beautifulsoup4==4.15.0
 blinker==1.9.0
 certifi==2026.11.20
@@ -22,7 +21,6 @@ requests==2.34.2
 rfeed==1.1.1
 soupsieve==4.1.6
 typing_extensions==4.16.0
-tzlocal==5.4.5
 urllib3==2.8.1
 Werkzeug==3.1.9
 waitress==3.0.2

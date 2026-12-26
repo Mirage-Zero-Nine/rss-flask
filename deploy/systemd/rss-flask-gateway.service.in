@@ -1,0 +1,22 @@
+[Unit]
+Description=RSS Flask gateway (configured image)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=90
+TimeoutStopSec=30
+KillMode=control-group
+
+# Substitute all @...@ values before installing. The listener is intentionally
+# explicit: choose the loopback/proxy address for the target host.
+ExecStartPre=-/usr/bin/docker rm -f @RSS_FLASK_GATEWAY_CONTAINER@
+ExecStart=/usr/bin/docker run --init --name @RSS_FLASK_GATEWAY_CONTAINER@ --network @RSS_FLASK_NETWORK@ --env-file @RSS_FLASK_GATEWAY_ENV_FILE@ --memory=@RSS_FLASK_GATEWAY_MEMORY@ --cpus=@RSS_FLASK_GATEWAY_CPUS@ --pids-limit=128 --memory-swap=@RSS_FLASK_GATEWAY_MEMORY@ --tmpfs /tmp:rw,nosuid,nodev,size=@RSS_FLASK_GATEWAY_TMPFS_SIZE@ -p @RSS_FLASK_GATEWAY_BIND@ @RSS_FLASK_IMAGE@
+ExecStop=/usr/bin/docker stop --time 30 @RSS_FLASK_GATEWAY_CONTAINER@
+
+[Install]
+WantedBy=multi-user.target

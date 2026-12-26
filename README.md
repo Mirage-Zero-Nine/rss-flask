@@ -22,7 +22,8 @@ Or run the entry point directly:
 python app.py
 ```
 
-Redis is required for normal application use. Running without Redis is only useful for local debugging; routes serve empty feeds and cache writes are skipped.
+The gateway serves empty RSS until a feed is published on a reachable Redis instance.
+It returns HTTP 503 when it cannot read Redis.
 
 For production serving, run:
 
@@ -30,8 +31,9 @@ For production serving, run:
 python -m application.server
 ```
 
-This starts one Waitress process and one refresh scheduler. `/health/live`
-reports HTTP liveness; `/health/ready` checks Redis connectivity. Keep
+This starts one Waitress gateway process. Scheduled refresh and cleanup run in
+separate bounded one-shot containers; see [`deploy/README.md`](deploy/README.md).
+`/health/live` reports HTTP liveness. `/health/ready` checks Redis connectivity. Keep
 environment-specific deployment configuration outside this repository.
 
 ## Configuration
@@ -39,7 +41,9 @@ environment-specific deployment configuration outside this repository.
 Supported configuration values:
 
 - `RSS_REDIS_URL`
+- `RSS_GATEWAY_REDIS_URL` (optional gateway override)
 - `RSS_SCHEDULER_REFRESH_PERIOD_MINUTES`
+- `RSS_CACHE_RETENTION_ENABLED`
 - `rss_redis_url` in `config.yml`
 - `scheduler_refresh_period_in_minutes` in `config.yml`
 - `router_refresh_periods` in `config.yml` - per-router refresh period in minutes
@@ -100,68 +104,60 @@ python -m pyright
 
 `rss-flask` is a Flask service that converts upstream websites and feeds into stable RSS XML endpoints. Each router targets one source, normalizes article metadata and content, stores the result in Redis, and serves RSS from cache.
 
-## Cache Model
+## Cache model
 
-Redis stores feed data and retention bookkeeping.
+The gateway reads the published UTF-8 RSS at
+`rss_flask:feed_xml:v1:<feed-path>` in one Redis GET per request.
+The crawler stores article bodies and per-variant metadata using the existing
+`router_cache:*` keys. It reuses the existing RSS renderer to publish new XML
+after a refresh. A failed fetch keeps the last good document available. Sony
+Alpha Rumors also repairs up to four missing historical bodies per run.
 
-- Metadata list per feed variant.
-- Article content payload per article.
-- Last-build timestamp per feed variant.
-- Client article-access scores and cleanup generations.
+The workers serialize changes per group of feeds that share article bodies.
+They recover interrupted publication on a later run. The gateway and its
+Redis credential do not write article data or record reading activity.
 
-Cache keys are derived from router path plus optional route parameters.
-Refreshes publish new metadata only when the corresponding article body has
-been stored. A failed fetch leaves existing cache records available. The Sony
-Alpha Rumors refresh can also recover up to four missing historical bodies
-per run from their original article URLs.
+## One-shot workers and timers
 
-Feed requests read article bodies in batches and omit missing or empty
-bodies. Requests for the same feed can share one render. The process keeps
-rendered XML for up to 15 seconds, with limits of 24 feeds and 64 MiB total.
-A new last-build timestamp or cleanup generation bypasses the previous version immediately.
-
-Examples:
-
-- `router_cache:cnbeta:...`
-- `router_cache:zaobao-realtime-world:...`
-- `router_cache:apple-newsroom:...`
-
-## Scheduler
-
-The scheduler is APScheduler-based and runs inside the Flask process.
-
-There are two timing layers:
+The deployment worker performs due checks using two timing layers:
 
 - Global scheduler interval: `RSS_SCHEDULER_REFRESH_PERIOD_MINUTES` or `scheduler_refresh_period_in_minutes`.
 - Per-router upstream cooldown: each router has its own `period` in milliseconds.
 
-The global scheduler determines how often jobs are considered. The router-level `period` determines whether that router actually refetches upstream content or keeps serving the existing cache.
+The main timer determines how often jobs are considered. The router-level
+`period` determines whether that router actually refetches upstream content or
+keeps serving the existing cache.
 
 The current default global scheduler interval is `15` minutes.
 
-## Scheduled Redis retention
+The versioned deployment templates run `python -m application.crawler` on two
+host timers: `--lane main` every 15 minutes and `--lane yahoo` every 2 minutes.
+The main timer must be kept in sync with `RSS_SCHEDULER_REFRESH_PERIOD_MINUTES`;
+the worker still honors `config.yml` router periods and performs due checks.
+Use `--lane all` for a manual combined run and `--seed-only` for an approved
+bootstrap. Workers use `RSS_REDIS_URL` and the retention enable flag, and
+expose no HTTP listener.
 
-The existing scheduler checks for unused cache entries daily at **04:30 UTC**.
-It removes an article only when its publication date is older than 30 days
-and no client has received it in an RSS response in the previous 30 days.
-The initial 30-day observation period is persisted in Redis so existing data
-receives a full window of tracking. If access tracking fails, the observation
-period restarts when Redis is available. Cleanup skips a source if any feed
-index is missing or unexpected. An undated body is kept even if its feed
-metadata has a date.
+`python -m application.cleaner` previews the projected cleanup by default.
+`--apply` additionally requires `RSS_CACHE_RETENTION_ENABLED=1`. The daily
+template runs at 04:30 UTC with `--scheduled`, which previews with the
+default setting and applies after the worker flag is explicitly enabled.
 
-Only a successful RSS GET records the article keys included in the response,
-including when the rendered XML is cached. Article links go to the publishers.
-A client that continues fetching a full feed keeps the entries included in
-that feed active. If the server cannot confirm that the returned articles
-are protected from cleanup, it retries once and returns HTTP 503 if the
-second attempt also fails.
+See [`deploy/README.md`](deploy/README.md) for parameter substitution,
+private-network and Redis ACL requirements, validation, bootstrap, and
+rollback. No production deployment is changed by these source templates.
 
-Cleanup removes an eligible body and its references from all declared feed
-variants in the same Redis transaction. It leaves last-build timestamps in
-place and invalidates the affected rendered feeds. Set
-`RSS_CACHE_RETENTION_ENABLED=0` to pause the daily cleanup while continuing
-to record client access. The scheduler logs aggregate cleanup counts.
+## Publication-age cleanup
+
+The cleaner previews by default and checks all feed indexes before reporting
+impact. Apply mode uses a 30-day publication-age policy: an article is
+eligible only when its newest reliable publication date is strictly older
+than 30 days. Undated bodies and incomplete or malformed source inventories
+are retained/skipped. Ordinary gateway reads do not extend this age window.
+Apply commits changed indexes together with their replacement feeds, then
+unlinks unreferenced eligible bodies in bounded batches. Set
+`RSS_CACHE_RETENTION_ENABLED=0` during shadow validation. Enable scheduled
+deletion only after reviewing projected counts and preparing a backup.
 
 ## Active Endpoints
 
@@ -188,7 +184,7 @@ are retained.
 Apple Newsroom accepts ISO 8601 Atom dates as well as RFC 2822 RSS dates.
 Article publication dates take precedence over Atom update timestamps. During
 refresh, cached articles with missing dates are repaired without replacing their
-content. RSS requests record access without modifying article content.
+content.
 
 ### Parameterized Routes
 
