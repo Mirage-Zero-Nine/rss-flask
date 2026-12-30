@@ -52,9 +52,10 @@ The main timer is 15 minutes, matching the default
 `RSS_SCHEDULER_REFRESH_PERIOD_MINUTES`. If that value is changed, change
 `OnCalendar` in the main timer to the same cadence and verify that its service
 timeout is shorter than that cadence. Configure router-specific periods in
-`config.yml`. The templates schedule the Yahoo lane every two minutes and the
-cleaner daily at 04:30 UTC. `Persistent=true` coalesces missed timer events
-after downtime.
+`config.yml`. The templates schedule the Yahoo lane every two minutes, at 45
+seconds after each even-minute boundary, and the cleaner daily at 04:30 UTC.
+This avoids simultaneous starts with the main crawler at the hour and half hour.
+`Persistent=true` coalesces missed timer events after downtime.
 
 Set Docker resource limits when rendering the units. The following values are
 examples. Size them for concurrent workers, Redis, and large feed responses.
@@ -83,7 +84,7 @@ commands and run:
 ```sh
 systemd-analyze verify /staging/rss-flask-*.service /staging/rss-flask-*.timer
 systemd-analyze calendar '*-*-* *:00/15:00 UTC'
-systemd-analyze calendar '*-*-* *:00/2:00 UTC'
+systemd-analyze calendar '*-*-* *:00/2:45 UTC'
 systemd-analyze calendar '*-*-* 04:30:00 UTC'
 ```
 

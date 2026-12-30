@@ -87,11 +87,33 @@ def test_yahoo_existing_body_is_kept_and_metadata_refresh_continues(monkeypatch)
     router = build_router()
     monkeypatch.setattr(router, "_fetch_yahoo_page", lambda url: object())
     monkeypatch.setattr(router, "_parse_yahoo_articles", lambda soup, category, existing: [article])
-    replacement = FeedItem(title=article.title, link=article.link, description="new body")
-    replacement.persist_to_cache = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("old body overwritten"))
-    monkeypatch.setattr(router, "_build_yahoo_article_entry", lambda value: replacement)
+
+    def unexpected_fetch(value):
+        raise AssertionError("cached article fetched again")
+
+    monkeypatch.setattr(router, "_build_yahoo_article_entry", unexpected_fetch)
 
     assert router.refresh_from_yahoo() is True
     assert len(writes["metadata"]) == 2
     for _, published in writes["metadata"]:
         assert [item.cache_key for item in published] == [article.cache_key]
+
+
+def test_yahoo_rechecks_body_after_download_under_lock(monkeypatch):
+    article = metadata()
+    router = build_router()
+    writes = patch_common_cache(monkeypatch, existing_metadata=[])
+    monkeypatch.setattr(router, "_fetch_yahoo_page", lambda url: object())
+    monkeypatch.setattr(router, "_parse_yahoo_articles",
+                        lambda soup, category, existing: [article] if category == "world" else [])
+    reads = iter([None, {"description": "Reuters body added during download"}])
+    monkeypatch.setattr(reuters_module, "read_feed_item_from_cache", lambda key: next(reads))
+    replacement = FeedItem(title=article.title, link=article.link, description="Yahoo body")
+    monkeypatch.setattr(router, "_build_yahoo_article_entry", lambda value: replacement)
+
+    def unexpected_write(*args, **kwargs):
+        raise AssertionError("concurrent Reuters body overwritten")
+
+    monkeypatch.setattr(replacement, "persist_to_cache", unexpected_write)
+    assert router.refresh_from_yahoo() is True
+    assert len(writes["metadata"]) == 1
