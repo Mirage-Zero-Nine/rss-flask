@@ -4,7 +4,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from html import unescape
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -765,6 +765,30 @@ class ReutersRouter(BaseRouter):
                     pub_dates[url] = date
         return pub_dates
 
+    @staticmethod
+    def _yahoo_category(ylk: str, href: str) -> str | None:
+        """Prefer the publisher topic. Newer Yahoo headlines omit it."""
+        topic = re.search(r"(?:^|;)\s*cnt_tpc:([^;]+)", ylk)
+        if topic and topic[1].strip():
+            return topic[1].strip().lower()
+
+        try:
+            url = urlsplit(href)
+        except ValueError:
+            return None
+        if url.scheme != "https" or not url.path.rsplit("/", 1)[-1]:
+            return None
+        if url.hostname == "finance.yahoo.com" and url.path.startswith((
+            "/news/", "/markets/", "/economy/", "/business/", "/industry/",
+        )):
+            return "business"
+        if url.hostname in {"www.yahoo.com", "news.yahoo.com"}:
+            if url.path.startswith("/news/world/articles/"):
+                return "world"
+            if url.path.startswith("/news/business/articles/"):
+                return "business"
+        return None
+
     def _parse_yahoo_articles(self, soup, category: str, existing_metadata: list[dict] | None) -> list[Metadata]:
         pub_dates = self._parse_yahoo_pub_dates(soup)
         strm = soup.find("div", id="strm")
@@ -777,11 +801,10 @@ class ReutersRouter(BaseRouter):
         seen_titles: set[str] = set()
         for link in links:
             ylk = link.get("data-ylk", "")
-            cat_match = re.search(r"cnt_tpc:([^;]+)", ylk)
-            if not cat_match or cat_match.group(1).lower() != category:
+            href = link.get("href", "")
+            if self._yahoo_category(ylk, href) != category:
                 continue
 
-            href = link.get("href", "")
             title = self._normalize_title(link.get_text(strip=True))
             if not href or not title:
                 continue
@@ -994,15 +1017,22 @@ class ReutersRouter(BaseRouter):
             )
 
             fetched_entries: dict[str, FeedItem] = {}
+            cache_hits = 0
             for metadata in incoming_metadata:
+                # Avoid fetching the same stories every two minutes. The locked
+                # pass below still resolves the final key and checks it again.
+                cached = read_feed_item_from_cache(metadata.cache_key)
+                if cached and cached.get("description"):
+                    cache_hits += 1
+                    continue
                 entry = self._build_yahoo_article_entry(metadata)
                 if entry and entry.description:
                     fetched_entries[metadata.cache_key] = entry
 
-            content_failures = len(incoming_metadata) - len(fetched_entries)
+            attempted = len(incoming_metadata) - cache_hits
             logging.info(
-                "Reuters Yahoo-source content build category=%s succeeded=%d/%d failed=%d",
-                category, len(fetched_entries), len(incoming_metadata), content_failures,
+                "Reuters Yahoo-source content build category=%s succeeded=%d/%d failed=%d cached=%d",
+                category, len(fetched_entries), attempted, attempted - len(fetched_entries), cache_hits,
             )
 
             token = self._acquire_metadata_lock(category, "yahoo", len(incoming_metadata))
